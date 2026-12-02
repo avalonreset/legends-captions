@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.7 - 2026-12-02
+
+- Ship canonical `cto-legends.com` homepage/documentation URLs, update unified `legends-youtube` handoff link, sync vendored `cto-legends` router skill pin (`ff90a8bd2348`), and standardize release artifact checksums.
+
 ## v0.1.6 - 2026-11-22
 
 - Sync vendored `cto-legends` router skill pin (`69ddc4f68faa`), enforce LF line endings via `.gitattributes`, and standardize release artifact checksums.
