@@ -1,12 +1,17 @@
+* text=auto eol=lf
+*.png binary
+*.webp binary
 *.py text eol=lf
 *.md text eol=lf
 *.sh text eol=lf
-*.ps1 text eol=crlf
 *.json text eol=lf
+*.jsonl text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
 *.toml text eol=lf
 *.txt text eol=lf
+*.cff text eol=lf
+*.in text eol=lf
 *.ass text eol=lf
 *.srt text eol=lf
 *.vtt text eol=lf

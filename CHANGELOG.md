@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0 - 2026-12-03
+
+- Add native line-delimited `*.words.jsonl` ledger ingestion (`render-ass --input` and `normalize --input`) for zero-friction handoffs from `legends-youtube` (`legends-yt-dlp` CrispASR Parakeet and NeMo Forced Aligner word ledgers), preserving bounded size limits, symlink refusal, strict UTF-8 validation, line-numbered error diagnostics, and deterministic word timing extraction.
+- Upgrade `legends-captions doctor` to probe `ffmpeg` and `ffprobe` paths and parsed versions, emit non-blocking advisories for older FFmpeg builds (`< 6.0` or pre-2024 snapshots), and verify `libass` `ass` and `subtitles` filter availability (`ass_filter_available`, `subtitles_filter_available`) directly via argv with bounded timeouts.
+- Add machine-readable `routes.json` (`legends.routes/v1`), update `.gitattributes` with `* text=auto eol=lf`, and expand `docs/AGENT-RECIPE.md` and `README.md` with cross-module `*.words.jsonl` handoff and CrispASR/FFmpeg `libass` guidance.
+
 ## 0.1.7 - 2026-12-02
 
 - Ship canonical `cto-legends.com` homepage/documentation URLs, update unified `legends-youtube` handoff link, sync vendored `cto-legends` router skill pin (`ff90a8bd2348`), and standardize release artifact checksums.

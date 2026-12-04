@@ -26,6 +26,7 @@ REQUIRED = [
     "CHANGELOG.md",
     "CITATION.cff",
     "MANIFEST.in",
+    "routes.json",
     "docs/AGENT-RECIPE.md",
     "skills/cto-legends/SKILL.md",
     ".legends-module",
@@ -125,11 +126,12 @@ def check(root: Path = ROOT) -> list[str]:
         if mod != "legends-captions":
             errors.append(f".legends-module mismatch: {mod!r}")
 
-    if all((root / f).is_file() for f in ("pyproject.toml", "src/legends_captions/__init__.py", "CITATION.cff", "CHANGELOG.md")):
+    if all((root / f).is_file() for f in ("pyproject.toml", "src/legends_captions/__init__.py", "CITATION.cff", "CHANGELOG.md", "routes.json")):
         pyproject = (root / "pyproject.toml").read_text(encoding="utf-8-sig")
         init_py = (root / "src/legends_captions/__init__.py").read_text(encoding="utf-8-sig")
         citation = (root / "CITATION.cff").read_text(encoding="utf-8-sig")
         changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8-sig")
+        routes_data = json.loads((root / "routes.json").read_text(encoding="utf-8-sig"))
         m_py = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, re.M)
         m_init = re.search(r'^__version__\s*=\s*"([^"]+)"', init_py, re.M)
         m_cit = re.search(r'^version:\s*"?([^"\r\n]+)"?', citation, re.M)
@@ -139,6 +141,7 @@ def check(root: Path = ROOT) -> list[str]:
             "__init__.py": m_init.group(1) if m_init else None,
             "CITATION.cff": m_cit.group(1).strip() if m_cit else None,
             "CHANGELOG.md": m_chg.group(1) if m_chg else None,
+            "routes.json": routes_data.get("version") if isinstance(routes_data, dict) else None,
         }
         if len(set(versions.values())) != 1 or None in versions.values():
             errors.append(f"Version mismatch across files: {versions}")

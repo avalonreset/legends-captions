@@ -8,8 +8,10 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 
@@ -29,14 +31,23 @@ from .policy import (
     CaptionToken,
     PolicyResult,
     apply_caption_policy,
-    normalize_text,
 )
 
 
 _CANDIDATE_REPO_ROOT = Path(__file__).resolve().parents[2]
 MAX_CONFIG_BYTES = 1 * 1024 * 1024
 MAX_INPUT_BYTES = 25 * 1024 * 1024
+FFMPEG_PROBE_TIMEOUT_SECONDS = 10
+FFMPEG_MIN_RECOMMENDED_MAJOR = 6
+FFMPEG_MIN_RECOMMENDED_SNAPSHOT_YEAR = 2024
+_JSONL_SUFFIXES = {".jsonl", ".ndjson"}
 _MACOS_SYSTEM_SYMLINKS = {Path("/var"), Path("/tmp"), Path("/etc")}
+_TOOL_VERSION_LINE_RE = re.compile(r"^(?:ffmpeg|ffprobe)\s+version\s+(?P<version>\S+)", re.IGNORECASE)
+_SNAPSHOT_ISO_DATE_RE = re.compile(r"(?:^|[^0-9])(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])(?:$|[^0-9])")
+_SNAPSHOT_COMPACT_DATE_RE = re.compile(r"(?:^|[-_.])(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?:$|[-_.])")
+_SEMVER_RE = re.compile(r"^(?:n|\d+:)?(\d+)\.(\d+)(?:\.(\d+))?", re.IGNORECASE)
+_COPYRIGHT_YEAR_RE = re.compile(r"Copyright\s*\(c\)\s*\d{4}-(20\d{2})", re.IGNORECASE)
+_FFMPEG_FILTER_LINE_RE = re.compile(r"^\s*[A-Za-z.]{2,6}\s+(?P<name>[A-Za-z0-9_]+)\s+\S+->\S+")
 
 
 def resolve_project_root() -> Path:
@@ -62,7 +73,7 @@ def _check_parent_symlinks(path: Path) -> None:
             raise ValueError(f"Refusing path traversing symlinked directory: {parent}")
 
 
-def _read_safe_json_file(path: Path, *, max_bytes: int, label: str) -> object:
+def _read_safe_text_file(path: Path, *, max_bytes: int, label: str) -> str:
     if path.is_symlink():
         raise ValueError(f"Refusing symlink for {label}: {path}")
     _check_parent_symlinks(path)
@@ -74,8 +85,29 @@ def _read_safe_json_file(path: Path, *, max_bytes: int, label: str) -> object:
         raise ValueError(f"Refusing non-regular file for {label}: {path}")
     if st.st_size > max_bytes:
         raise ValueError(f"{label} exceeds maximum size of {max_bytes} bytes: {path}")
-    raw = path.read_text(encoding="utf-8")
-    return json.loads(raw, parse_constant=_reject_nonfinite)
+    with open(path, "rb") as handle:
+        fstat = os.fstat(handle.fileno())
+        if not stat.S_ISREG(fstat.st_mode):
+            raise ValueError(f"Refusing non-regular file for {label}: {path}")
+        if st.st_ino and fstat.st_ino and (st.st_dev, st.st_ino) != (fstat.st_dev, fstat.st_ino):
+            raise ValueError(f"Refusing file replaced during read for {label}: {path}")
+        raw_bytes = handle.read(max_bytes + 1)
+    if len(raw_bytes) > max_bytes:
+        raise ValueError(f"{label} exceeds maximum size of {max_bytes} bytes: {path}")
+    try:
+        return raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Invalid UTF-8 encoding in {label}: {path} ({exc})") from None
+
+
+def _read_safe_json_file(path: Path, *, max_bytes: int, label: str) -> object:
+    raw = _read_safe_text_file(path, max_bytes=max_bytes, label=label)
+    try:
+        return json.loads(raw, parse_constant=_reject_nonfinite)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"Invalid JSON in {label} ({path.name} line {exc.lineno}, column {exc.colno}): {exc.msg}"
+        ) from None
 
 
 def _write_safe_file(path: Path, content: str, *, overwrite: bool, label: str) -> None:
@@ -147,11 +179,161 @@ def load_config(path: Path | None = None) -> dict[str, object]:
     raise FileNotFoundError("No default caption config found (looked in package data and configs/).")
 
 
+def _probe_tool_command(
+    argv: list[str],
+    *,
+    timeout: int = FFMPEG_PROBE_TIMEOUT_SECONDS,
+) -> tuple[bool, str, str | None]:
+    """Run an external tool probe directly via argv without invoking a shell."""
+    try:
+        completed = subprocess.run(
+            argv,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "", f"timed out after {timeout}s"
+    except OSError as exc:
+        return False, "", str(exc)
+    combined = "\n".join(part for part in (completed.stdout, completed.stderr) if part)
+    if completed.returncode != 0:
+        return False, combined, f"exited with status {completed.returncode}"
+    return True, combined, None
+
+
+def _parse_tool_version(output: str) -> tuple[str | None, str | None]:
+    for line in output.splitlines()[:10]:
+        stripped = line.strip()
+        match = _TOOL_VERSION_LINE_RE.match(stripped)
+        if match:
+            return match.group("version"), stripped
+    return None, None
+
+
+def _ffmpeg_version_advisory(version: str | None, raw_line: str | None = None) -> str | None:
+    if not version:
+        return None
+    iso_match = _SNAPSHOT_ISO_DATE_RE.search(version)
+    if iso_match:
+        year = int(iso_match.group(1))
+        if year < FFMPEG_MIN_RECOMMENDED_SNAPSHOT_YEAR:
+            return (
+                f"FFmpeg build '{version}' is a pre-{FFMPEG_MIN_RECOMMENDED_SNAPSHOT_YEAR} snapshot; "
+                f"consider upgrading to FFmpeg {FFMPEG_MIN_RECOMMENDED_MAJOR}.0+ for current libass and filter compatibility."
+            )
+        return None
+    compact_match = _SNAPSHOT_COMPACT_DATE_RE.search(version)
+    if compact_match:
+        year = int(compact_match.group(1))
+        if year < FFMPEG_MIN_RECOMMENDED_SNAPSHOT_YEAR:
+            return (
+                f"FFmpeg build '{version}' is a pre-{FFMPEG_MIN_RECOMMENDED_SNAPSHOT_YEAR} snapshot; "
+                f"consider upgrading to FFmpeg {FFMPEG_MIN_RECOMMENDED_MAJOR}.0+ for current libass and filter compatibility."
+            )
+        return None
+    semver_match = _SEMVER_RE.match(version)
+    if semver_match:
+        major = int(semver_match.group(1))
+        if major < FFMPEG_MIN_RECOMMENDED_MAJOR:
+            return (
+                f"FFmpeg build '{version}' is older than {FFMPEG_MIN_RECOMMENDED_MAJOR}.0; "
+                f"consider upgrading to FFmpeg {FFMPEG_MIN_RECOMMENDED_MAJOR}.0+ for current libass and filter compatibility."
+            )
+        return None
+    copyright_match = _COPYRIGHT_YEAR_RE.search(raw_line or "")
+    if copyright_match:
+        year = int(copyright_match.group(1))
+        if year < FFMPEG_MIN_RECOMMENDED_SNAPSHOT_YEAR:
+            return (
+                f"FFmpeg build '{version}' appears to be from {year} (pre-{FFMPEG_MIN_RECOMMENDED_SNAPSHOT_YEAR}); "
+                f"consider upgrading to FFmpeg {FFMPEG_MIN_RECOMMENDED_MAJOR}.0+ for current libass and filter compatibility."
+            )
+    return None
+
+
+def _parse_ffmpeg_filters(output: str) -> set[str]:
+    filters: set[str] = set()
+    for line in output.splitlines():
+        match = _FFMPEG_FILTER_LINE_RE.match(line)
+        if match:
+            filters.add(match.group("name"))
+    return filters
+
+
+def _probe_ffmpeg_capabilities(
+    ffmpeg_path: str | None,
+    ffprobe_path: str | None,
+) -> dict[str, object]:
+    advisories: list[str] = []
+    ffmpeg_version: str | None = None
+    ffprobe_version: str | None = None
+    ass_filter_available = False
+    subtitles_filter_available = False
+
+    if ffmpeg_path:
+        ok, version_out, err = _probe_tool_command([ffmpeg_path, "-version"])
+        if ok:
+            ffmpeg_version, raw_line = _parse_tool_version(version_out)
+            if ffmpeg_version is None:
+                advisories.append("Could not parse FFmpeg version string from 'ffmpeg -version'.")
+            else:
+                stale_note = _ffmpeg_version_advisory(ffmpeg_version, raw_line)
+                if stale_note:
+                    advisories.append(stale_note)
+        else:
+            advisories.append(f"FFmpeg version probe failed ({err}); burn-in readiness could not be verified.")
+
+        filters_ok, filters_out, filters_err = _probe_tool_command([ffmpeg_path, "-hide_banner", "-filters"])
+        if filters_ok:
+            filters = _parse_ffmpeg_filters(filters_out)
+            ass_filter_available = "ass" in filters
+            subtitles_filter_available = "subtitles" in filters
+            if not ass_filter_available:
+                advisories.append(
+                    "FFmpeg 'ass' filter (libass) is unavailable; ASS burn-in will fail until FFmpeg is compiled with --enable-libass."
+                )
+        else:
+            advisories.append(
+                f"FFmpeg filter probe failed ({filters_err}); 'ass' filter availability could not be verified."
+            )
+    else:
+        advisories.append(
+            "FFmpeg not found on PATH; offline ASS generation works, but video burn-in requires FFmpeg with libass."
+        )
+
+    if ffprobe_path:
+        ok, version_out, err = _probe_tool_command([ffprobe_path, "-version"])
+        if ok:
+            ffprobe_version, _ = _parse_tool_version(version_out)
+            if ffprobe_version is None:
+                advisories.append("Could not parse ffprobe version string from 'ffprobe -version'.")
+        else:
+            advisories.append(f"ffprobe version probe failed ({err}).")
+    else:
+        advisories.append("ffprobe not found on PATH; offline ASS generation works, but media stream probing requires ffprobe.")
+
+    return {
+        "ffmpeg_version": ffmpeg_version,
+        "ffprobe_version": ffprobe_version,
+        "ass_filter_available": ass_filter_available,
+        "subtitles_filter_available": subtitles_filter_available,
+        "advisories": advisories,
+    }
+
+
 def command_doctor(args: argparse.Namespace) -> int:
     config = load_config(Path(args.config) if args.config else None)
     root = resolve_project_root()
     raw_dir = root / ".raw" / "sources"
     raw_sources = sorted(raw_dir.glob("*")) if raw_dir.is_dir() and not raw_dir.is_symlink() else []
+    ffmpeg_path = shutil.which("ffmpeg")
+    ffprobe_path = shutil.which("ffprobe")
+    media_probe = _probe_ffmpeg_capabilities(ffmpeg_path, ffprobe_path)
     report = {
         "project": "Legends Captions",
         "version": __version__,
@@ -159,8 +341,13 @@ def command_doctor(args: argparse.Namespace) -> int:
         "source_checkout": (root / ".legends-module").is_file(),
         "config_profile": config.get("profile"),
         "raw_source_files": len(raw_sources),
-        "ffmpeg": shutil.which("ffmpeg"),
-        "ffprobe": shutil.which("ffprobe"),
+        "ffmpeg": ffmpeg_path,
+        "ffmpeg_version": media_probe["ffmpeg_version"],
+        "ffprobe": ffprobe_path,
+        "ffprobe_version": media_probe["ffprobe_version"],
+        "ass_filter_available": media_probe["ass_filter_available"],
+        "subtitles_filter_available": media_probe["subtitles_filter_available"],
+        "advisories": media_probe["advisories"],
         "python": sys.executable,
     }
     print(json.dumps(report, indent=2))
@@ -183,12 +370,23 @@ def command_policy_report(_: argparse.Namespace) -> int:
 
 
 def command_normalize(args: argparse.Namespace) -> int:
-    text = " ".join(args.text)
-    result = apply_caption_policy(text.split())
-    if args.manifest:
-        print(json.dumps(build_policy_manifest(result, source="cli"), indent=2))
+    if args.input and args.text:
+        raise ValueError("Provide either positional text or --input <json_or_jsonl_path>, not both.")
+    if args.input:
+        tokens = _load_caption_input_tokens(Path(args.input), default_start=0.0)
+        result = apply_caption_policy(tokens)
+        source = str(args.input)
+    elif args.text:
+        text = " ".join(args.text)
+        result = apply_caption_policy(text.split())
+        source = "cli"
     else:
-        print(normalize_text(text, uppercase=args.uppercase))
+        raise ValueError("Provide either positional text or --input <json_or_jsonl_path>.")
+
+    if args.manifest:
+        print(json.dumps(build_policy_manifest(result, source=source), indent=2))
+    else:
+        print(result.caption_text(uppercase=args.uppercase))
     return 0
 
 
@@ -209,13 +407,134 @@ def command_ffmpeg_filter(args: argparse.Namespace) -> int:
 def _validate_timestamp(value: object, field_name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         raise ValueError(f"Invalid {field_name} {value!r}: expected finite number.")
-    parsed = float(value)
+    try:
+        parsed = float(value)
+    except ValueError:
+        raise ValueError(f"Invalid {field_name} {value!r}: expected finite number.") from None
     if not math.isfinite(parsed) or parsed < 0.0 or parsed > MAX_TIMECODE_SECONDS:
         raise ValueError(f"Invalid {field_name} {value!r}: expected 0.0 <= {field_name} <= {MAX_TIMECODE_SECONDS}.")
     return parsed
 
 
-def _tokens_from_json_payload(payload: object, default_start: float) -> list[CaptionToken]:
+def _format_location(source_name: str | None, line_no: int | None) -> str:
+    if source_name and line_no is not None:
+        return f" in {source_name} at line {line_no}"
+    if line_no is not None:
+        return f" at line {line_no}"
+    if source_name:
+        return f" in {source_name}"
+    return ""
+
+
+def _parse_jsonl_records(raw: str, *, source_name: str) -> list[tuple[int, dict[str, object]]]:
+    records: list[tuple[int, dict[str, object]]] = []
+    normalized_raw = raw.replace("\r\n", "\n").replace("\r", "\n")
+    for line_no, raw_line in enumerate(normalized_raw.split("\n"), start=1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped, parse_constant=_reject_nonfinite)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"Malformed JSONL in {source_name} at line {line_no} (column {exc.colno}): {exc.msg}"
+            ) from None
+        except ValueError as exc:
+            raise ValueError(f"Malformed JSONL in {source_name} at line {line_no}: {exc}") from None
+        if not isinstance(obj, dict):
+            raise ValueError(
+                f"Malformed JSONL in {source_name} at line {line_no}: expected JSON object, got {type(obj).__name__}."
+            )
+        records.append((line_no, obj))
+    if not records:
+        raise ValueError(f"Input JSONL file contains no JSON objects: {source_name}")
+    return records
+
+
+def _tokens_from_items(
+    items: list[object],
+    default_start: float,
+    *,
+    source_name: str | None = None,
+    line_numbers: list[int] | None = None,
+    strict_objects: bool = False,
+) -> list[CaptionToken]:
+    tokens: list[CaptionToken] = []
+    cursor = _validate_timestamp(default_start, "start")
+    for idx_item, item in enumerate(items):
+        line_no = line_numbers[idx_item] if line_numbers is not None else None
+        loc = _format_location(source_name, line_no)
+        if not strict_objects and isinstance(item, str):
+            words = item.split()
+            for word in words:
+                end_cur = min(MAX_TIMECODE_SECONDS, cursor + 0.35)
+                tokens.append(CaptionToken(text=word, start=cursor, end=end_cur, source_text=word))
+                cursor = end_cur
+            continue
+        if not isinstance(item, dict):
+            if strict_objects:
+                raise ValueError(f"Malformed record{loc}: expected JSON object, got {type(item).__name__}.")
+            continue
+        text_val = item.get("text")
+        if text_val is None:
+            text_val = item.get("word")
+        if text_val is None:
+            text_val = item.get("token")
+        if text_val is not None and not isinstance(text_val, str):
+            raise ValueError(f"Invalid token text{loc}: expected string, got {type(text_val).__name__}.")
+        raw_text = (text_val or "").strip()
+        if not raw_text:
+            if strict_objects:
+                raise ValueError(f"Missing non-empty 'word', 'text', or 'token' field{loc}.")
+            continue
+        words = raw_text.split()
+        raw_start = item["start"] if item.get("start") is not None else item.get("start_seconds")
+        raw_end = item["end"] if item.get("end") is not None else item.get("end_seconds")
+        try:
+            start_val = _validate_timestamp(raw_start, "start") if raw_start is not None else cursor
+            end_val = (
+                _validate_timestamp(raw_end, "end")
+                if raw_end is not None
+                else min(MAX_TIMECODE_SECONDS, start_val + max(0.35, 0.35 * len(words)))
+            )
+        except ValueError as exc:
+            if loc:
+                raise ValueError(f"{exc}{loc}") from None
+            raise
+        if end_val < start_val:
+            raise ValueError(f"Invalid token timing{loc}: end ({end_val}) precedes start ({start_val}).")
+        if end_val == start_val:
+            end_val = min(MAX_TIMECODE_SECONDS, start_val + max(0.35, 0.35 * len(words)))
+        step = (end_val - start_val) / len(words)
+        for idx, word in enumerate(words):
+            w_start = start_val + idx * step
+            w_end = end_val if idx == len(words) - 1 else start_val + (idx + 1) * step
+            tokens.append(CaptionToken(text=word, start=w_start, end=w_end, source_text=word))
+        cursor = end_val
+    return tokens
+
+
+def _tokens_from_json_payload(payload: object, default_start: float = 0.0) -> list[CaptionToken]:
+    if isinstance(payload, str):
+        try:
+            parsed = json.loads(payload, parse_constant=_reject_nonfinite)
+        except json.JSONDecodeError as exc:
+            if exc.msg == "Extra data" and payload.lstrip().startswith("{"):
+                records = _parse_jsonl_records(payload, source_name="input")
+                return _tokens_from_items(
+                    [row for _, row in records],
+                    default_start,
+                    source_name="input",
+                    line_numbers=[line_no for line_no, _ in records],
+                    strict_objects=True,
+                )
+            raise ValueError(f"Invalid JSON input (line {exc.lineno}, column {exc.colno}): {exc.msg}") from None
+        if isinstance(parsed, dict) and not any(
+            isinstance(parsed.get(key), list) for key in ("tokens", "words", "events", "segments")
+        ) and any(parsed.get(key) is not None for key in ("word", "text", "token")):
+            return _tokens_from_items([parsed], default_start, source_name="input", line_numbers=[1], strict_objects=True)
+        return _tokens_from_json_payload(parsed, default_start=default_start)
+
     items: list[object]
     if isinstance(payload, list):
         items = payload
@@ -230,38 +549,43 @@ def _tokens_from_json_payload(payload: object, default_start: float) -> list[Cap
     else:
         raise ValueError("Input JSON must be a list of token/segment objects or a dict containing one.")
 
-    tokens: list[CaptionToken] = []
-    cursor = _validate_timestamp(default_start, "start")
-    for item in items:
-        if isinstance(item, str):
-            words = item.split()
-            for word in words:
-                tokens.append(CaptionToken(text=word, start=cursor, end=cursor + 0.35, source_text=word))
-                cursor += 0.35
-            continue
-        if not isinstance(item, dict):
-            continue
-        raw_text = str(item.get("text") if item.get("text") is not None else item.get("word") or "").strip()
-        if not raw_text:
-            continue
-        words = raw_text.split()
-        start_val = _validate_timestamp(item["start"], "start") if item.get("start") is not None else cursor
-        end_val = (
-            _validate_timestamp(item["end"], "end")
-            if item.get("end") is not None
-            else start_val + max(0.35, 0.35 * len(words))
+    return _tokens_from_items(items, default_start)
+
+
+def _load_caption_input_tokens(
+    path: Path,
+    *,
+    default_start: float = 0.0,
+    max_bytes: int | None = None,
+) -> list[CaptionToken]:
+    limit = MAX_INPUT_BYTES if max_bytes is None else max_bytes
+    label = "input JSONL file" if path.suffix.lower() in _JSONL_SUFFIXES else "input JSON file"
+    raw = _read_safe_text_file(path, max_bytes=limit, label=label)
+    if path.suffix.lower() in _JSONL_SUFFIXES:
+        records = _parse_jsonl_records(raw, source_name=path.name)
+        return _tokens_from_items(
+            [row for _, row in records],
+            default_start,
+            source_name=path.name,
+            line_numbers=[line_no for line_no, _ in records],
+            strict_objects=True,
         )
-        if end_val < start_val:
-            raise ValueError(f"Invalid token timing: end ({end_val}) precedes start ({start_val}).")
-        if end_val == start_val:
-            end_val = min(MAX_TIMECODE_SECONDS, start_val + max(0.35, 0.35 * len(words)))
-        step = (end_val - start_val) / len(words)
-        for idx, word in enumerate(words):
-            w_start = start_val + idx * step
-            w_end = start_val + (idx + 1) * step
-            tokens.append(CaptionToken(text=word, start=w_start, end=w_end, source_text=word))
-        cursor = end_val
-    return tokens
+    try:
+        payload = json.loads(raw, parse_constant=_reject_nonfinite)
+    except json.JSONDecodeError as exc:
+        if exc.msg == "Extra data" and raw.lstrip().startswith("{"):
+            records = _parse_jsonl_records(raw, source_name=path.name)
+            return _tokens_from_items(
+                [row for _, row in records],
+                default_start,
+                source_name=path.name,
+                line_numbers=[line_no for line_no, _ in records],
+                strict_objects=True,
+            )
+        raise ValueError(
+            f"Invalid JSON in {label} ({path.name} line {exc.lineno}, column {exc.colno}): {exc.msg}"
+        ) from None
+    return _tokens_from_json_payload(payload, default_start=default_start)
 
 
 def _resolve_render_policy(args: argparse.Namespace) -> PolicyResult:
@@ -269,10 +593,11 @@ def _resolve_render_policy(args: argparse.Namespace) -> PolicyResult:
     if args.duration is not None:
         if not math.isfinite(float(args.duration)) or float(args.duration) <= 0.0 or float(args.duration) > MAX_TIMECODE_SECONDS:
             raise ValueError(f"Invalid --duration {args.duration!r}: expected positive finite number <= {MAX_TIMECODE_SECONDS}.")
+    if args.input and args.text:
+        raise ValueError("Provide either positional text or --input <json_or_jsonl_path>, not both.")
     if args.input:
         input_path = Path(args.input)
-        payload = _read_safe_json_file(input_path, max_bytes=MAX_INPUT_BYTES, label="input JSON file")
-        tokens = _tokens_from_json_payload(payload, default_start=start)
+        tokens = _load_caption_input_tokens(input_path, default_start=start)
     elif args.text:
         words = " ".join(args.text).split()
         duration = float(args.duration) if args.duration is not None else max(1.0, len(words) * 0.35)
@@ -289,7 +614,7 @@ def _resolve_render_policy(args: argparse.Namespace) -> PolicyResult:
             for idx, word in enumerate(words)
         ]
     else:
-        raise ValueError("Provide either positional text or --input <json_path>.")
+        raise ValueError("Provide either positional text or --input <json_or_jsonl_path>.")
     return apply_caption_policy(tokens)
 
 
@@ -307,8 +632,12 @@ def command_render_ass(args: argparse.Namespace) -> int:
     cursor = _validate_timestamp(args.start, "--start")
     if args.mode == "line":
         if result.tokens:
-            first_start = result.tokens[0].start if result.tokens[0].start is not None else cursor
-            last_end = result.tokens[-1].end if result.tokens[-1].end is not None else first_start + max(1.0, len(result.tokens) * 0.35)
+            starts = [tok.start for tok in result.tokens if tok.start is not None]
+            ends = [tok.end for tok in result.tokens if tok.end is not None]
+            first_start = min(starts) if starts else cursor
+            last_end = max(ends) if ends else first_start + max(1.0, len(result.tokens) * 0.35)
+            if last_end < first_start:
+                last_end = first_start
             events.append(
                 AssEvent(
                     start=first_start,
@@ -384,8 +713,12 @@ def build_parser() -> argparse.ArgumentParser:
     policy = subparsers.add_parser("policy-report", help="Print contextual correction policy rules.")
     policy.set_defaults(func=command_policy_report)
 
-    normalize = subparsers.add_parser("normalize", help="Normalize a text snippet through caption policy.")
-    normalize.add_argument("text", nargs="+")
+    normalize = subparsers.add_parser(
+        "normalize",
+        help="Normalize inline text or timed JSON / *.words.jsonl ledgers through caption policy.",
+    )
+    normalize.add_argument("text", nargs="*", help="Optional inline text when --input is not supplied.")
+    normalize.add_argument("--input", help="Path to JSON or *.words.jsonl file containing timed words, tokens, or segments.")
     normalize.add_argument("--uppercase", action="store_true", help="Print caption display text in uppercase.")
     normalize.add_argument("--manifest", action="store_true", help="Print a correction manifest instead of text.")
     normalize.set_defaults(func=command_normalize)
@@ -395,7 +728,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Apply caption policy and build a deterministic active-word or line ASS subtitle document.",
     )
     render_ass.add_argument("text", nargs="*", help="Optional inline text when --input is not supplied.")
-    render_ass.add_argument("--input", help="Path to JSON file containing timed words, tokens, or segments.")
+    render_ass.add_argument("--input", help="Path to JSON or *.words.jsonl file containing timed words, tokens, or segments.")
     render_ass.add_argument("--output", help="Optional output path for the generated .ass file.")
     render_ass.add_argument("--manifest-output", help="Optional output path for the policy correction manifest JSON.")
     render_ass.add_argument(

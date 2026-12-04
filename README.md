@@ -39,7 +39,7 @@ Once [`cto-legends`](https://github.com/avalonreset/cto-legends) is installed, y
 
 ### 1. Contextual ASR policy, proportional word timing, and spoken acronym lock (`policy.py`)
 
-Before a single subtitle event is rendered, `apply_caption_policy` runs a deterministic two-pass pipeline over inline text or word-timed JSON (`tokens`, `words`, `events`, or `segments` from faster-whisper or NVIDIA NeMo Parakeet / NeMo Forced Aligner):
+Before a single subtitle event is rendered, `apply_caption_policy` runs a deterministic two-pass pipeline over inline text, word-timed `.json` (`tokens`, `words`, `events`, or `segments`), or line-delimited `*.words.jsonl` word ledgers emitted by `legends-youtube` (`legends-yt-dlp` CrispASR Parakeet / NVIDIA NeMo Forced Aligner) and faster-whisper:
 
 - **Longest-match domain glossary and grammar repair:** Repairs high-evidence ASR errors (`low raw` to `LoRA`, `C dance 2.0` / `exacting 2.0` to `Seedance 2.0`, `what is this unlock` to `what does this unlock`, `sticking the 30` to `sticking to 30`) while preserving trailing punctuation and surrounding prose.
 - **Proportional millisecond timing redistribution (`distribute_timing`):** Whenever a phrase rule changes token count, the original audio time span (`first.start` to `last.end`) is subdivided evenly across the replacement tokens so active-word highlights never jump, overlap, or freeze.
@@ -60,10 +60,10 @@ Every subcommand in `legends-captions` is hardened against injection, non-finite
 
 | Command | Surface | What It Does |
 | :--- | :--- | :--- |
-| `legends-captions doctor` | **Readiness & Profile Check** | Verifies Python 3.11+, active style profile (`configs/default_vertical_4k60.json`), checkout state, and optional `ffmpeg` / `ffprobe` binaries on `PATH`. |
+| `legends-captions doctor` | **Readiness & FFmpeg/libass Check** | Verifies Python 3.11+, active style profile (`configs/default_vertical_4k60.json`), checkout state, `ffmpeg` / `ffprobe` paths and parsed versions, `libass` (`ass` / `subtitles`) filter availability (`ass_filter_available`), and non-blocking staleness advisories for older FFmpeg builds. |
 | `legends-captions policy-report` | **Correction Rule Catalog** | Prints the full JSON catalog of active phrase rules, replacement strings, categories, confidence scores, and rationales. |
-| `legends-captions normalize` | **Text Repair & QA Manifest** | Normalizes inline text (`--uppercase`) or emits a structured `legends_captions.policy_manifest.v1` JSON audit receipt (`--manifest`) recording every decision and token span. |
-| `legends-captions render-ass` | **9:16 / 16:9 / 1:1 ASS Builder** | Emits active-word (`--mode word`) or full-line (`--mode line`) `.ass` subtitle documents for any PlayRes canvas (`--width 2160 --height 3840` default) with atomic fail-closed writes (`--overwrite` required to replace existing files) and optional `--manifest-output`. |
+| `legends-captions normalize` | **Text Repair & QA Manifest** | Normalizes inline text or `--input` (`.json` / `*.words.jsonl`) with optional `--uppercase`, or emits a structured `legends_captions.policy_manifest.v1` JSON audit receipt (`--manifest`) recording every decision and token span. |
+| `legends-captions render-ass` | **9:16 / 16:9 / 1:1 ASS Builder** | Ingests inline text, `.json`, or `legends-youtube` `*.words.jsonl` word ledgers and emits active-word (`--mode word`) or full-line (`--mode line`) `.ass` subtitle documents for any PlayRes canvas (`--width 2160 --height 3840` default) with atomic fail-closed writes (`--overwrite` required to replace existing files) and optional `--manifest-output`. |
 | `legends-captions ffmpeg-filter` | **CWE-88 FFmpeg Filter Guard** | Escapes Windows drive colons, backslashes, quotes, brackets, commas, and semicolons into a deterministic `[0:v]setpts=PTS-STARTPTS,ass=filename='...'[v]` filtergraph string (`--json` supported). |
 
 ## Ad-hoc SRT burns vs `legends-captions`
@@ -73,7 +73,7 @@ Every subcommand in `legends-captions` is hardened against injection, non-finite
 ## Quick start
 
 ```sh
-# 1. Verify runtime health, active 4K60 profile, and FFmpeg availability
+# 1. Verify runtime health, active 4K60 profile, FFmpeg version, and libass filter support
 legends-captions doctor
 legends-captions policy-report
 
@@ -81,9 +81,11 @@ legends-captions policy-report
 legends-captions normalize --uppercase "low raw teaches the model"
 legends-captions normalize --uppercase "it may not be as exacting 2.0,"
 legends-captions normalize --manifest "L O R A."
+legends-captions normalize --input video.words.jsonl --manifest
 
 # 3. Render active-word 4K60 vertical (2160x3840) or 16:9 (3840x2160) ASS subtitles
 legends-captions render-ass --uppercase "low raw teaches the model"
+legends-captions render-ass --input video.words.jsonl --output captions.ass --manifest-output correction_manifest.json --uppercase --overwrite
 legends-captions render-ass --input words.json --output captions.ass --manifest-output correction_manifest.json --uppercase --overwrite
 
 # 4. Format an injection-safe FFmpeg libavfilter string for burn-in
@@ -97,7 +99,7 @@ legends-captions ffmpeg-filter --ass captions.ass --json
 
 `legends-captions` corrects, times, and renders captions without bundling heavy ASR model weights or recording audio itself. Pair it with sibling modules in the `cto-legends` ecosystem:
 
-- [`legends-yt-dlp` (bundled in `legends-youtube`)](https://github.com/avalonreset/legends-youtube) to pull source videos, extract audio, and generate local GPU word-timestamp JSON ledgers.
+- [`legends-yt-dlp` (bundled in `legends-youtube`)](https://github.com/avalonreset/legends-youtube) to pull source videos, extract audio, and generate local GPU CrispASR Parakeet or NeMo Forced Aligner `*.words.jsonl` word ledgers that feed directly into `legends-captions render-ass --input <video>.words.jsonl` and `normalize --input <video>.words.jsonl`.
 - [`legends-ambient-intelligence`](https://github.com/avalonreset/legends-ambient-intelligence) for recorded voice memos and offline Whisper or Parakeet transcription.
 - [`legends-hyperyap`](https://github.com/avalonreset/legends-hyperyap) for live local voice dictation.
 - [`legends-obs`](https://github.com/avalonreset/legends-obs) to capture verified local 4K60 tutorial and creator recordings.
@@ -130,6 +132,7 @@ legends-captions doctor
 ```text
 configs/    reusable caption style (default_vertical_4k60.json) and correction glossary
 docs/       agent recipe, install guide, architecture, compatibility, and release checklist
+routes.json machine-readable CLI command and cross-module handoff catalog
 skills/     pinned copy of the central cto-legends router skill (only registered skill)
 src/        zero-dependency Python package (policy, ass_builder, manifest, cli)
 tests/      regression tests covering CLI smoke, symlink/CWE-88 guards, and phrase policy

@@ -1,0 +1,81 @@
+{
+  "schema": "legends.routes/v1",
+  "module": "legends-captions",
+  "version": "0.2.0",
+  "entrypoints": [
+    "legends-captions"
+  ],
+  "handoffs": {
+    "upstream": [
+      {
+        "module": "legends-youtube",
+        "artifact": "*.words.jsonl",
+        "description": "Line-delimited word ledgers produced by legends-yt-dlp intelligence transcribe, import-words, or NFA alignment (CrispASR Parakeet and NeMo Forced Aligner) consumed directly by render-ass --input and normalize --input."
+      }
+    ],
+    "downstream": [
+      {
+        "module": "legends-youtube",
+        "artifact": "*.ass / captioned video",
+        "description": "Rendered active-word .ass subtitles and escaped FFmpeg burn-in filtergraphs ready for draft upload or subtitle attachment."
+      },
+      {
+        "module": "legends-capcut",
+        "artifact": "*.ass / policy_manifest.json",
+        "description": "Policy-repaired caption scripts and correction manifests for desktop timeline packaging."
+      }
+    ]
+  },
+  "routes": [
+    {
+      "id": "legends-captions:doctor",
+      "cli": "legends-captions",
+      "command": "doctor",
+      "summary": "Verify Python 3.11+, active style profile, FFmpeg and ffprobe paths and versions, libass ass/subtitles filter availability, and staleness advisories offline.",
+      "mode": "read-only",
+      "requires_confirmation": false,
+      "auth": "none",
+      "paid_api": false
+    },
+    {
+      "id": "legends-captions:policy-report",
+      "cli": "legends-captions",
+      "command": "policy-report",
+      "summary": "Print the JSON catalog of contextual ASR phrase replacement rules, categories, confidence scores, and rationales.",
+      "mode": "read-only",
+      "requires_confirmation": false,
+      "auth": "none",
+      "paid_api": false
+    },
+    {
+      "id": "legends-captions:normalize",
+      "cli": "legends-captions",
+      "command": "normalize",
+      "summary": "Normalize inline text or timed JSON / *.words.jsonl ledgers through contextual caption policy and optionally emit a policy correction manifest.",
+      "mode": "read-only",
+      "requires_confirmation": false,
+      "auth": "none",
+      "paid_api": false
+    },
+    {
+      "id": "legends-captions:render-ass",
+      "cli": "legends-captions",
+      "command": "render-ass",
+      "summary": "Ingest inline text, JSON, or legends-youtube *.words.jsonl ledgers, apply contextual policy and spoken-acronym locking, and render deterministic .ass subtitles plus optional correction manifests.",
+      "mode": "write-output",
+      "requires_confirmation": false,
+      "auth": "none",
+      "paid_api": false
+    },
+    {
+      "id": "legends-captions:ffmpeg-filter",
+      "cli": "legends-captions",
+      "command": "ffmpeg-filter",
+      "summary": "Format a deterministic, CWE-88 escaped FFmpeg libavfilter ass=filename='...' filtergraph string with Windows drive-colon and backslash escaping.",
+      "mode": "read-only",
+      "requires_confirmation": false,
+      "auth": "none",
+      "paid_api": false
+    }
+  ]
+}

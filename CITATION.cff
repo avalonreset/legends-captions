@@ -8,8 +8,8 @@ authors:
 repository-code: 'https://github.com/avalonreset/legends-captions'
 url: 'https://github.com/avalonreset/legends-captions'
 license: MIT
-version: 0.1.7
-date-released: "2026-12-02"
+version: 0.2.0
+date-released: "2026-12-03"
 keywords:
   - video-captions
   - subtitles
