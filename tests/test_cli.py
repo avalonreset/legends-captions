@@ -4,9 +4,11 @@ import io
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -24,9 +26,12 @@ from legends_captions.ass_builder import (
 )
 from legends_captions.cli import (
     _ffmpeg_version_advisory,
+    _is_symlink_or_junction,
     _parse_ffmpeg_filters,
     _parse_tool_version,
+    _read_safe_text_file,
     _tokens_from_json_payload,
+    _write_safe_file,
     build_parser,
     load_config,
     main,
@@ -435,6 +440,26 @@ class WordsJsonlIngestionTests(unittest.TestCase):
             self.assertEqual(code6, 2)
             self.assertIn("no JSON objects", err6)
 
+            # Negative timestamp on line 1 formats cleanly without a stray period before location
+            neg_ts = Path(tmp) / "negative_ts.words.jsonl"
+            neg_ts.write_text('{"word": "neg", "start": -0.5, "end": 0.5}\n', encoding="utf-8")
+            code7, _, err7 = self.run_main(["render-ass", "--input", str(neg_ts)])
+            self.assertEqual(code7, 2)
+            self.assertIn("expected 0.0 <= start <= 86400.0 in negative_ts.words.jsonl at line 1", err7)
+            self.assertNotIn(". in ", err7)
+
+            # Non-numeric timestamp on line 2 also strips trailing period before location
+            bad_ts = Path(tmp) / "bad_ts.words.jsonl"
+            bad_ts.write_text(
+                json.dumps(_make_youtube_word_row("ok", 0.0, 0.4, 0))
+                + '\n{"word": "oops", "start": 0.4, "end": "not-a-number"}\n',
+                encoding="utf-8",
+            )
+            code8, _, err8 = self.run_main(["render-ass", "--input", str(bad_ts)])
+            self.assertEqual(code8, 2)
+            self.assertIn("expected finite number in bad_ts.words.jsonl at line 2", err8)
+            self.assertNotIn(". in ", err8)
+
     def test_words_jsonl_enforces_strict_utf8_size_cap_and_symlink_refusal(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
@@ -475,6 +500,200 @@ class WordsJsonlIngestionTests(unittest.TestCase):
                 code_psym, _, err_psym = self.run_main(["render-ass", "--input", str(oversized)])
             self.assertEqual(code_psym, 2)
             self.assertIn("symlink", err_psym.lower())
+
+    def test_junction_detection_python311_fallback_and_cross_platform_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            fake_junc = tmp_dir / "junc_dir"
+            fake_junc.mkdir()
+            ledger = fake_junc / "clip.words.jsonl"
+            ledger.write_text(json.dumps(_make_youtube_word_row("ok", 0.0, 0.4, 0)) + "\n", encoding="utf-8")
+            ass_file = fake_junc / "captions.ass"
+            ass_file.write_text("[Script Info]\n", encoding="utf-8")
+
+            # 1) Python 3.12+ os.path.isjunction path
+            def fake_isjunction(candidate) -> bool:
+                return Path(candidate) == fake_junc
+
+            with mock.patch("legends_captions.cli.os.path.isjunction", fake_isjunction, create=True):
+                self.assertTrue(_is_symlink_or_junction(fake_junc))
+                self.assertFalse(_is_symlink_or_junction(tmp_dir))
+
+                code_in, _, err_in = self.run_main(["normalize", "--input", str(ledger)])
+                self.assertEqual(code_in, 2)
+                self.assertIn("junction", err_in.lower())
+
+                code_out, _, err_out = self.run_main(
+                    ["render-ass", "--output", str(fake_junc / "out.ass"), "--overwrite", "hello"]
+                )
+                self.assertEqual(code_out, 2)
+                self.assertIn("junction", err_out.lower())
+
+                code_man, _, err_man = self.run_main(
+                    [
+                        "render-ass",
+                        "--output",
+                        str(tmp_dir / "safe.ass"),
+                        "--manifest-output",
+                        str(fake_junc / "manifest.json"),
+                        "--overwrite",
+                        "hello",
+                    ]
+                )
+                self.assertEqual(code_man, 2)
+                self.assertIn("junction", err_man.lower())
+                self.assertFalse((tmp_dir / "safe.ass").exists())
+
+                code_ass, _, err_ass = self.run_main(["ffmpeg-filter", "--ass", str(ass_file)])
+                self.assertEqual(code_ass, 2)
+                self.assertIn("junction", err_ass.lower())
+
+            # 2) Python 3.11 fallback (os.path.isjunction absent -> os.lstat reparse tag & attribute checks)
+            real_lstat = os.lstat
+            for fake_st, expected in (
+                (SimpleNamespace(st_mode=stat.S_IFDIR, st_reparse_tag=0xA0000003, st_file_attributes=0x0410), True),
+                (SimpleNamespace(st_mode=stat.S_IFDIR, st_reparse_tag=0xA000000C, st_file_attributes=0x0410), True),
+                (SimpleNamespace(st_mode=stat.S_IFDIR, st_reparse_tag=0, st_file_attributes=0x0410), True),
+                (SimpleNamespace(st_mode=stat.S_IFDIR, st_reparse_tag=0x9000001A, st_file_attributes=0x0410), False),
+                (SimpleNamespace(st_mode=stat.S_IFDIR, st_reparse_tag=0, st_file_attributes=0x0010), False),
+            ):
+                def fake_lstat(candidate, _st=fake_st):
+                    if Path(candidate) == fake_junc:
+                        return _st
+                    return real_lstat(candidate)
+
+                with mock.patch("legends_captions.cli.os.path.isjunction", None, create=True), mock.patch(
+                    "legends_captions.cli.os.lstat", side_effect=fake_lstat
+                ):
+                    self.assertEqual(_is_symlink_or_junction(fake_junc), expected)
+
+            # Verify full CLI refusal on Python 3.11 fallback when parent has IO_REPARSE_TAG_MOUNT_POINT
+            def fake_lstat_mount(candidate):
+                if Path(candidate) == fake_junc:
+                    return SimpleNamespace(st_mode=stat.S_IFDIR, st_reparse_tag=0xA0000003, st_file_attributes=0x0410)
+                return real_lstat(candidate)
+
+            with mock.patch("legends_captions.cli.os.path.isjunction", None, create=True), mock.patch(
+                "legends_captions.cli.os.lstat", side_effect=fake_lstat_mount
+            ):
+                code_311_in, _, err_311_in = self.run_main(["render-ass", "--input", str(ledger)])
+                self.assertEqual(code_311_in, 2)
+                self.assertIn("junction", err_311_in.lower())
+
+                code_311_ass, _, err_311_ass = self.run_main(["ffmpeg-filter", "--ass", str(ass_file)])
+                self.assertEqual(code_311_ass, 2)
+                self.assertIn("junction", err_311_ass.lower())
+
+            # Non-existent path never triggers false positive
+            self.assertFalse(_is_symlink_or_junction(tmp_dir / "does_not_exist.ass"))
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows NTFS directory junction regression test")
+    def test_windows_real_ntfs_junction_blocked_across_cli_and_helpers(self) -> None:
+        import _winapi
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            real_target = tmp_dir / "real_target"
+            real_target.mkdir()
+            safe_out = tmp_dir / "safe_out"
+            safe_out.mkdir()
+            ledger = real_target / "nested.words.jsonl"
+            ledger.write_text(json.dumps(_make_youtube_word_row("junction", 0.0, 0.5, 0)) + "\n", encoding="utf-8")
+            ass_target = real_target / "existing.ass"
+            ass_target.write_text("[Script Info]\n", encoding="utf-8")
+            cfg_target = real_target / "cfg.json"
+            cfg_target.write_text('{"profile": "test"}\n', encoding="utf-8")
+
+            junc_dir = tmp_dir / "junc_link"
+            _winapi.CreateJunction(str(real_target), str(junc_dir))
+            try:
+                self.assertTrue(_is_symlink_or_junction(junc_dir))
+                self.assertFalse(_is_symlink_or_junction(real_target))
+
+                # Also prove Python 3.11 lstat fallback detects the real NTFS junction
+                with mock.patch("legends_captions.cli.os.path.isjunction", None, create=True):
+                    self.assertTrue(_is_symlink_or_junction(junc_dir))
+
+                # --input traversal on normalize and render-ass
+                code_norm, _, err_norm = self.run_main(["normalize", "--input", str(junc_dir / "nested.words.jsonl")])
+                self.assertEqual(code_norm, 2)
+                self.assertIn("junction", err_norm.lower())
+
+                code_render_in, _, err_render_in = self.run_main(
+                    ["render-ass", "--input", str(junc_dir / "nested.words.jsonl")]
+                )
+                self.assertEqual(code_render_in, 2)
+                self.assertIn("junction", err_render_in.lower())
+
+                # Direct junction path passed as --input
+                code_direct_in, _, err_direct_in = self.run_main(["normalize", "--input", str(junc_dir)])
+                self.assertEqual(code_direct_in, 2)
+                self.assertIn("junction", err_direct_in.lower())
+
+                # Traversal with '..' crossing a junction
+                sibling_ledger = tmp_dir / "sibling.words.jsonl"
+                sibling_ledger.write_text(json.dumps(_make_youtube_word_row("ok", 0.0, 0.5, 0)) + "\n", encoding="utf-8")
+                dotdot_path = junc_dir / ".." / "sibling.words.jsonl"
+                code_dotdot, _, err_dotdot = self.run_main(["normalize", "--input", str(dotdot_path)])
+                self.assertEqual(code_dotdot, 2)
+                self.assertIn("junction", err_dotdot.lower())
+
+                # --output traversal on render-ass (zero files created in real_target)
+                code_out, _, err_out = self.run_main(
+                    [
+                        "render-ass",
+                        "--input",
+                        str(ledger),
+                        "--output",
+                        str(junc_dir / "out_via_junction.ass"),
+                        "--overwrite",
+                    ]
+                )
+                self.assertEqual(code_out, 2)
+                self.assertIn("junction", err_out.lower())
+                self.assertFalse((real_target / "out_via_junction.ass").exists())
+
+                # --manifest-output traversal on render-ass fails atomically before writing --output
+                code_man, _, err_man = self.run_main(
+                    [
+                        "render-ass",
+                        "--input",
+                        str(ledger),
+                        "--output",
+                        str(safe_out / "atomic.ass"),
+                        "--manifest-output",
+                        str(junc_dir / "manifest.json"),
+                        "--overwrite",
+                    ]
+                )
+                self.assertEqual(code_man, 2)
+                self.assertIn("junction", err_man.lower())
+                self.assertFalse((safe_out / "atomic.ass").exists())
+                self.assertFalse((real_target / "manifest.json").exists())
+
+                # --ass traversal and direct junction target on ffmpeg-filter
+                code_ass, _, err_ass = self.run_main(["ffmpeg-filter", "--ass", str(junc_dir / "existing.ass")])
+                self.assertEqual(code_ass, 2)
+                self.assertIn("junction", err_ass.lower())
+
+                code_ass_dir, _, err_ass_dir = self.run_main(["ffmpeg-filter", "--ass", str(junc_dir)])
+                self.assertEqual(code_ass_dir, 2)
+                self.assertIn("junction", err_ass_dir.lower())
+
+                # --config traversal on doctor
+                code_cfg, _, err_cfg = self.run_main(["doctor", "--config", str(junc_dir / "cfg.json")])
+                self.assertEqual(code_cfg, 2)
+                self.assertIn("junction", err_cfg.lower())
+
+                # Direct helper guards
+                with self.assertRaises(ValueError):
+                    _read_safe_text_file(junc_dir / "nested.words.jsonl", max_bytes=1024, label="test input")
+                with self.assertRaises(ValueError):
+                    _write_safe_file(junc_dir / "direct.ass", "blocked\n", overwrite=True, label="test output")
+                self.assertFalse((real_target / "direct.ass").exists())
+            finally:
+                if junc_dir.exists() or _is_symlink_or_junction(junc_dir):
+                    os.rmdir(junc_dir)
 
     def test_tokens_from_json_payload_handles_jsonl_string_and_second_aliases(self) -> None:
         raw_jsonl = (

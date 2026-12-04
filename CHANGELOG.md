@@ -2,7 +2,8 @@
 
 ## 0.2.0 - 2026-12-03
 
-- Add native line-delimited `*.words.jsonl` ledger ingestion (`render-ass --input` and `normalize --input`) for zero-friction handoffs from `legends-youtube` (`legends-yt-dlp` CrispASR Parakeet and NeMo Forced Aligner word ledgers), preserving bounded size limits, symlink refusal, strict UTF-8 validation, line-numbered error diagnostics, and deterministic word timing extraction.
+- Add native line-delimited `*.words.jsonl` ledger ingestion (`render-ass --input` and `normalize --input`) for zero-friction handoffs from `legends-youtube` (`legends-yt-dlp` CrispASR Parakeet and NeMo Forced Aligner word ledgers), preserving bounded size limits, symlink and Windows NTFS junction refusal, strict UTF-8 validation, line-numbered error diagnostics, and deterministic word timing extraction.
+- Harden path traversal guards in `cli.py` to reject both symlinks and Windows NTFS directory junctions / reparse points (Python 3.11+ compatible across `--input`, `--output`, `--manifest-output`, and `--ass`), and normalize timestamp validation error punctuation when appending line-numbered locations.
 - Upgrade `legends-captions doctor` to probe `ffmpeg` and `ffprobe` paths and parsed versions, emit non-blocking advisories for older FFmpeg builds (`< 6.0` or pre-2024 snapshots), and verify `libass` `ass` and `subtitles` filter availability (`ass_filter_available`, `subtitles_filter_available`) directly via argv with bounded timeouts.
 - Add machine-readable `routes.json` (`legends.routes/v1`), update `.gitattributes` with `* text=auto eol=lf`, and expand `docs/AGENT-RECIPE.md` and `README.md` with cross-module `*.words.jsonl` handoff and CrispASR/FFmpeg `libass` guidance.
 

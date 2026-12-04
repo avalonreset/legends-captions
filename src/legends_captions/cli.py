@@ -42,6 +42,10 @@ FFMPEG_MIN_RECOMMENDED_MAJOR = 6
 FFMPEG_MIN_RECOMMENDED_SNAPSHOT_YEAR = 2024
 _JSONL_SUFFIXES = {".jsonl", ".ndjson"}
 _MACOS_SYSTEM_SYMLINKS = {Path("/var"), Path("/tmp"), Path("/etc")}
+_IO_REPARSE_TAG_MOUNT_POINT = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+_IO_REPARSE_TAG_SYMLINK = getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C)
+_WINDOWS_LINK_REPARSE_TAGS = (_IO_REPARSE_TAG_MOUNT_POINT, _IO_REPARSE_TAG_SYMLINK)
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
 _TOOL_VERSION_LINE_RE = re.compile(r"^(?:ffmpeg|ffprobe)\s+version\s+(?P<version>\S+)", re.IGNORECASE)
 _SNAPSHOT_ISO_DATE_RE = re.compile(r"(?:^|[^0-9])(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])(?:$|[^0-9])")
 _SNAPSHOT_COMPACT_DATE_RE = re.compile(r"(?:^|[-_.])(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?:$|[-_.])")
@@ -64,24 +68,81 @@ def _reject_nonfinite(token: str) -> None:
     raise ValueError(f"Non-finite JSON number {token!r} is not allowed.")
 
 
+def _stat_is_symlink_or_junction(st: object) -> bool:
+    """Return True if an lstat result represents a symlink or Windows junction/reparse link."""
+    mode = getattr(st, "st_mode", 0)
+    if mode and stat.S_ISLNK(mode):
+        return True
+    reparse_tag = getattr(st, "st_reparse_tag", 0)
+    if reparse_tag in _WINDOWS_LINK_REPARSE_TAGS:
+        return True
+    file_attrs = getattr(st, "st_file_attributes", 0)
+    if reparse_tag == 0 and bool(file_attrs & _FILE_ATTRIBUTE_REPARSE_POINT):
+        return True
+    return False
+
+
+def _is_symlink_or_junction(path: Path) -> bool:
+    """Return True if path is a symlink or Windows NTFS directory junction/reparse link (Python 3.11+ safe)."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        pass
+
+    isjunction = getattr(os.path, "isjunction", None)
+    if callable(isjunction):
+        try:
+            if isjunction(path):
+                return True
+        except (OSError, ValueError):
+            pass
+
+    try:
+        st = os.lstat(path)
+    except (OSError, ValueError):
+        return False
+    return _stat_is_symlink_or_junction(st)
+
+
 def _check_parent_symlinks(path: Path) -> None:
     abs_path = Path(os.path.abspath(str(path)))
     for parent in abs_path.parents:
-        if parent.is_symlink():
+        if _is_symlink_or_junction(parent):
             if sys.platform == "darwin" and parent in _MACOS_SYSTEM_SYMLINKS:
                 continue
-            raise ValueError(f"Refusing path traversing symlinked directory: {parent}")
+            raise ValueError(f"Refusing path traversing symlink or junction directory: {parent}")
+    if ".." in path.parts:
+        if path.anchor:
+            cur = Path(os.path.abspath(path.anchor))
+            parts = path.parts[1:]
+        else:
+            cur = Path(os.path.abspath("."))
+            parts = path.parts
+            if _is_symlink_or_junction(cur) and not (sys.platform == "darwin" and cur in _MACOS_SYSTEM_SYMLINKS):
+                raise ValueError(f"Refusing path traversing symlink or junction directory: {cur}")
+        for part in parts[:-1]:
+            if part == ".":
+                continue
+            if part == "..":
+                cur = cur.parent
+            else:
+                cur = cur / part
+            if _is_symlink_or_junction(cur):
+                if sys.platform == "darwin" and cur in _MACOS_SYSTEM_SYMLINKS:
+                    continue
+                raise ValueError(f"Refusing path traversing symlink or junction directory: {cur}")
 
 
 def _read_safe_text_file(path: Path, *, max_bytes: int, label: str) -> str:
-    if path.is_symlink():
-        raise ValueError(f"Refusing symlink for {label}: {path}")
+    if _is_symlink_or_junction(path):
+        raise ValueError(f"Refusing symlink or junction for {label}: {path}")
     _check_parent_symlinks(path)
     try:
         st = path.lstat()
     except FileNotFoundError:
         raise
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+    if _stat_is_symlink_or_junction(st) or not stat.S_ISREG(st.st_mode):
         raise ValueError(f"Refusing non-regular file for {label}: {path}")
     if st.st_size > max_bytes:
         raise ValueError(f"{label} exceeds maximum size of {max_bytes} bytes: {path}")
@@ -111,12 +172,12 @@ def _read_safe_json_file(path: Path, *, max_bytes: int, label: str) -> object:
 
 
 def _write_safe_file(path: Path, content: str, *, overwrite: bool, label: str) -> None:
-    if path.is_symlink():
-        raise ValueError(f"Refusing symlink output path for {label}: {path}")
+    if _is_symlink_or_junction(path):
+        raise ValueError(f"Refusing symlink or junction output path for {label}: {path}")
     _check_parent_symlinks(path)
     if path.exists():
         st = path.lstat()
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        if _stat_is_symlink_or_junction(st) or not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Refusing non-regular output target for {label}: {path}")
         if not overwrite:
             raise FileExistsError(f"Refusing to overwrite existing {label} without --overwrite: {path}")
@@ -127,8 +188,9 @@ def _write_safe_file(path: Path, content: str, *, overwrite: bool, label: str) -
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(content)
-        if path.is_symlink():
-            raise ValueError(f"Refusing symlink output path for {label}: {path}")
+        if _is_symlink_or_junction(path):
+            raise ValueError(f"Refusing symlink or junction output path for {label}: {path}")
+        _check_parent_symlinks(path)
         os.replace(tmp_path, path)
     except Exception:
         with suppress_os_error():
@@ -172,7 +234,7 @@ def load_config(path: Path | None = None) -> dict[str, object]:
         pass
 
     for candidate in (default_config_path(), _CANDIDATE_REPO_ROOT / "configs" / "default_vertical_4k60.json"):
-        if candidate.is_file() and not candidate.is_symlink():
+        if candidate.is_file() and not _is_symlink_or_junction(candidate):
             payload = _read_safe_json_file(candidate, max_bytes=MAX_CONFIG_BYTES, label="default config file")
             if isinstance(payload, dict):
                 return payload
@@ -330,7 +392,7 @@ def command_doctor(args: argparse.Namespace) -> int:
     config = load_config(Path(args.config) if args.config else None)
     root = resolve_project_root()
     raw_dir = root / ".raw" / "sources"
-    raw_sources = sorted(raw_dir.glob("*")) if raw_dir.is_dir() and not raw_dir.is_symlink() else []
+    raw_sources = sorted(raw_dir.glob("*")) if raw_dir.is_dir() and not _is_symlink_or_junction(raw_dir) else []
     ffmpeg_path = shutil.which("ffmpeg")
     ffprobe_path = shutil.which("ffprobe")
     media_probe = _probe_ffmpeg_capabilities(ffmpeg_path, ffprobe_path)
@@ -392,6 +454,10 @@ def command_normalize(args: argparse.Namespace) -> int:
 
 def command_ffmpeg_filter(args: argparse.Namespace) -> int:
     filter_complex = format_ffmpeg_ass_filtergraph(args.ass)
+    ass_path = Path(args.ass)
+    if _is_symlink_or_junction(ass_path):
+        raise ValueError(f"Refusing symlink or junction path for --ass: {ass_path}")
+    _check_parent_symlinks(ass_path)
     if args.json:
         payload = {
             "ass_path": str(args.ass),
@@ -499,7 +565,7 @@ def _tokens_from_items(
             )
         except ValueError as exc:
             if loc:
-                raise ValueError(f"{exc}{loc}") from None
+                raise ValueError(f"{str(exc).removesuffix('.')}{loc}") from None
             raise
         if end_val < start_val:
             raise ValueError(f"Invalid token timing{loc}: end ({end_val}) precedes start ({start_val}).")
@@ -659,15 +725,15 @@ def command_render_ass(args: argparse.Namespace) -> int:
     overwrite = bool(getattr(args, "overwrite", False))
     if args.output:
         output_path = Path(args.output)
-        if output_path.is_symlink():
-            raise ValueError(f"Refusing symlink output path for --output: {output_path}")
+        if _is_symlink_or_junction(output_path):
+            raise ValueError(f"Refusing symlink or junction output path for --output: {output_path}")
         _check_parent_symlinks(output_path)
         if output_path.exists() and not overwrite:
             raise FileExistsError(f"Refusing to overwrite existing --output file without --overwrite: {output_path}")
     if args.manifest_output:
         manifest_path = Path(args.manifest_output)
-        if manifest_path.is_symlink():
-            raise ValueError(f"Refusing symlink output path for --manifest-output: {manifest_path}")
+        if _is_symlink_or_junction(manifest_path):
+            raise ValueError(f"Refusing symlink or junction output path for --manifest-output: {manifest_path}")
         _check_parent_symlinks(manifest_path)
         if manifest_path.exists() and not overwrite:
             raise FileExistsError(
