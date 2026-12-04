@@ -10,6 +10,7 @@ import re
 
 _SAFE_STYLE_TOKEN_RE = re.compile(r"^[^\r\n,{}]{1,128}$")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_ASS_LITERAL_ESCAPE_RE = re.compile(r"\\([Nnh])")
 MAX_TIMECODE_SECONDS = 86400.0
 
 
@@ -80,9 +81,9 @@ def ass_time(seconds: float) -> str:
 def escape_ass(text: str) -> str:
     normalized = str(text).replace("\r\n", "\n").replace("\r", "\n")
     normalized = _CONTROL_CHAR_RE.sub("", normalized)
+    normalized = _ASS_LITERAL_ESCAPE_RE.sub(lambda match: f"\\\u2060{match.group(1)}", normalized)
     return (
-        normalized.replace("\\", "\\\\")
-        .replace("{", "\\{")
+        normalized.replace("{", "\\{")
         .replace("}", "\\}")
         .replace("\n", "\\N")
     )

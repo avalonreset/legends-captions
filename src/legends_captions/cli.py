@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import errno
 from importlib import resources
 import json
 import math
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 
 from . import __version__
 from .ass_builder import (
@@ -37,6 +38,8 @@ from .policy import (
 _CANDIDATE_REPO_ROOT = Path(__file__).resolve().parents[2]
 MAX_CONFIG_BYTES = 1 * 1024 * 1024
 MAX_INPUT_BYTES = 25 * 1024 * 1024
+MAX_CAPTION_TOKENS = 200_000
+MAX_PROBE_STREAM_BYTES = 1 * 1024 * 1024
 FFMPEG_PROBE_TIMEOUT_SECONDS = 10
 FFMPEG_MIN_RECOMMENDED_MAJOR = 6
 FFMPEG_MIN_RECOMMENDED_SNAPSHOT_YEAR = 2024
@@ -146,7 +149,22 @@ def _read_safe_text_file(path: Path, *, max_bytes: int, label: str) -> str:
         raise ValueError(f"Refusing non-regular file for {label}: {path}")
     if st.st_size > max_bytes:
         raise ValueError(f"{label} exceeds maximum size of {max_bytes} bytes: {path}")
-    with open(path, "rb") as handle:
+    if sys.platform != "win32":
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(str(path), open_flags)
+        except OSError as exc:
+            if exc.errno == getattr(errno, "ELOOP", None):
+                raise ValueError(f"Refusing symlink or junction for {label}: {path}") from None
+            raise
+        try:
+            handle = os.fdopen(fd, "rb")
+        except Exception:
+            os.close(fd)
+            raise
+    else:
+        handle = open(path, "rb")
+    with handle:
         fstat = os.fstat(handle.fileno())
         if not stat.S_ISREG(fstat.st_mode):
             raise ValueError(f"Refusing non-regular file for {label}: {path}")
@@ -156,7 +174,7 @@ def _read_safe_text_file(path: Path, *, max_bytes: int, label: str) -> str:
     if len(raw_bytes) > max_bytes:
         raise ValueError(f"{label} exceeds maximum size of {max_bytes} bytes: {path}")
     try:
-        return raw_bytes.decode("utf-8", errors="strict")
+        return raw_bytes.decode("utf-8", errors="strict").removeprefix("\ufeff")
     except UnicodeDecodeError as exc:
         raise ValueError(f"Invalid UTF-8 encoding in {label}: {path} ({exc})") from None
 
@@ -169,20 +187,64 @@ def _read_safe_json_file(path: Path, *, max_bytes: int, label: str) -> object:
         raise ValueError(
             f"Invalid JSON in {label} ({path.name} line {exc.lineno}, column {exc.colno}): {exc.msg}"
         ) from None
+    except RecursionError:
+        raise ValueError(f"Invalid JSON in {label} ({path.name}): nesting depth exceeded.") from None
 
 
-def _write_safe_file(path: Path, content: str, *, overwrite: bool, label: str) -> None:
+def _preflight_output_target(path: Path, *, overwrite: bool, label: str) -> None:
     if _is_symlink_or_junction(path):
         raise ValueError(f"Refusing symlink or junction output path for {label}: {path}")
     _check_parent_symlinks(path)
-    if path.exists():
+    abs_path = Path(os.path.abspath(str(path)))
+    for parent in abs_path.parents:
+        try:
+            parent_st = os.lstat(parent)
+        except FileNotFoundError:
+            continue
+        if _stat_is_symlink_or_junction(parent_st):
+            if sys.platform == "darwin" and parent in _MACOS_SYSTEM_SYMLINKS:
+                continue
+            raise ValueError(f"Refusing path traversing symlink or junction directory: {parent}")
+        if not stat.S_ISDIR(parent_st.st_mode):
+            raise ValueError(f"Refusing output path whose parent is not a directory for {label}: {parent}")
+        break
+    try:
         st = path.lstat()
-        if _stat_is_symlink_or_junction(st) or not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"Refusing non-regular output target for {label}: {path}")
-        if not overwrite:
-            raise FileExistsError(f"Refusing to overwrite existing {label} without --overwrite: {path}")
+    except FileNotFoundError:
+        return
+    if _stat_is_symlink_or_junction(st) or not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Refusing non-regular output target for {label}: {path}")
+    if not overwrite:
+        raise FileExistsError(f"Refusing to overwrite existing {label} without --overwrite: {path}")
+
+
+def _write_safe_file(path: Path, content: str, *, overwrite: bool, label: str) -> None:
+    _preflight_output_target(path, overwrite=overwrite, label=label)
     path.parent.mkdir(parents=True, exist_ok=True)
     _check_parent_symlinks(path)
+    if not overwrite:
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        if hasattr(os, "O_BINARY"):
+            open_flags |= os.O_BINARY
+        try:
+            fd = os.open(str(path), open_flags, 0o666)
+        except FileExistsError:
+            raise FileExistsError(f"Refusing to overwrite existing {label} without --overwrite: {path}") from None
+        try:
+            handle = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+        except Exception:
+            os.close(fd)
+            with suppress_os_error():
+                path.unlink(missing_ok=True)
+            raise
+        try:
+            with handle:
+                handle.write(content)
+        except Exception:
+            with suppress_os_error():
+                path.unlink(missing_ok=True)
+            raise
+        return
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
@@ -191,6 +253,14 @@ def _write_safe_file(path: Path, content: str, *, overwrite: bool, label: str) -
         if _is_symlink_or_junction(path):
             raise ValueError(f"Refusing symlink or junction output path for {label}: {path}")
         _check_parent_symlinks(path)
+        try:
+            existing_st = path.lstat()
+        except FileNotFoundError:
+            existing_st = None
+        if existing_st is not None and (
+            _stat_is_symlink_or_junction(existing_st) or not stat.S_ISREG(existing_st.st_mode)
+        ):
+            raise ValueError(f"Refusing non-regular output target for {label}: {path}")
         os.replace(tmp_path, path)
     except Exception:
         with suppress_os_error():
@@ -241,30 +311,147 @@ def load_config(path: Path | None = None) -> dict[str, object]:
     raise FileNotFoundError("No default caption config found (looked in package data and configs/).")
 
 
+def _resolve_external_binary(name: str) -> str | None:
+    """Resolve an external binary from explicit absolute PATH entries without CWD or script-shim hijacking."""
+    if not name or os.sep in name or (os.altsep and os.altsep in name):
+        return None
+    raw_path = os.environ.get("PATH", "")
+    if not raw_path:
+        return None
+
+    cwd_norm: str | None = None
+    if sys.platform == "win32":
+        try:
+            cwd_norm = os.path.normcase(os.path.abspath(str(Path.cwd().resolve())))
+        except OSError:
+            cwd_norm = os.path.normcase(os.path.abspath(os.getcwd()))
+
+    candidate_name = f"{name}.exe" if sys.platform == "win32" else name
+
+    for raw_entry in raw_path.split(os.pathsep):
+        entry = raw_entry.strip()
+        if sys.platform == "win32" and len(entry) >= 2 and entry[0] == '"' and entry[-1] == '"':
+            entry = entry[1:-1].strip()
+        if not entry or entry in {".", ".."} or "\x00" in entry:
+            continue
+        dir_path = Path(entry)
+        if not dir_path.is_absolute():
+            continue
+        if _is_symlink_or_junction(dir_path):
+            continue
+        try:
+            _check_parent_symlinks(dir_path)
+        except ValueError:
+            continue
+        try:
+            dir_st = os.lstat(dir_path)
+        except (OSError, ValueError):
+            continue
+        if _stat_is_symlink_or_junction(dir_st) or not stat.S_ISDIR(dir_st.st_mode):
+            continue
+        if cwd_norm is not None:
+            try:
+                resolved_dir = os.path.normcase(os.path.abspath(str(dir_path.resolve())))
+            except (OSError, ValueError):
+                continue
+            if resolved_dir == cwd_norm:
+                continue
+
+        candidate = dir_path / candidate_name
+        if _is_symlink_or_junction(candidate):
+            continue
+        try:
+            cand_st = os.lstat(candidate)
+        except (OSError, ValueError):
+            continue
+        if _stat_is_symlink_or_junction(cand_st) or not stat.S_ISREG(cand_st.st_mode):
+            continue
+        if sys.platform != "win32" and not os.access(candidate, os.X_OK):
+            continue
+        return str(candidate)
+    return None
+
+
+def _drain_stream_bounded(stream: object, max_bytes: int, sink: list[bytes]) -> None:
+    remaining = max_bytes
+    try:
+        while True:
+            chunk = stream.read(65536)  # type: ignore[attr-defined]
+            if not chunk:
+                break
+            if remaining > 0:
+                keep = chunk[:remaining]
+                sink.append(keep)
+                remaining -= len(keep)
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()  # type: ignore[attr-defined]
+        except OSError:
+            pass
+
+
 def _probe_tool_command(
     argv: list[str],
     *,
     timeout: int = FFMPEG_PROBE_TIMEOUT_SECONDS,
+    max_stream_bytes: int | None = None,
 ) -> tuple[bool, str, str | None]:
-    """Run an external tool probe directly via argv without invoking a shell."""
+    """Run an external tool probe directly via argv without invoking a shell, bounding captured output per stream."""
+    stream_limit = MAX_PROBE_STREAM_BYTES if max_stream_bytes is None else max_stream_bytes
     try:
-        completed = subprocess.run(
+        proc = subprocess.Popen(
             argv,
-            capture_output=True,
             stdin=subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=False,
         )
-    except subprocess.TimeoutExpired:
-        return False, "", f"timed out after {timeout}s"
     except OSError as exc:
         return False, "", str(exc)
-    combined = "\n".join(part for part in (completed.stdout, completed.stderr) if part)
-    if completed.returncode != 0:
-        return False, combined, f"exited with status {completed.returncode}"
+
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    threads: list[threading.Thread] = []
+    if proc.stdout is not None:
+        t_out = threading.Thread(
+            target=_drain_stream_bounded,
+            args=(proc.stdout, stream_limit, stdout_chunks),
+            daemon=True,
+        )
+        t_out.start()
+        threads.append(t_out)
+    if proc.stderr is not None:
+        t_err = threading.Thread(
+            target=_drain_stream_bounded,
+            args=(proc.stderr, stream_limit, stderr_chunks),
+            daemon=True,
+        )
+        t_err.start()
+        threads.append(t_err)
+
+    try:
+        returncode = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        with suppress_os_error():
+            proc.kill()
+        try:
+            proc.wait(timeout=2)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        for thread in threads:
+            thread.join(timeout=1.0)
+        return False, "", f"timed out after {timeout}s"
+
+    for thread in threads:
+        thread.join(timeout=1.0)
+
+    stdout_text = b"".join(stdout_chunks).decode("utf-8", errors="replace")
+    stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+    combined = "\n".join(part for part in (stdout_text, stderr_text) if part)
+    if returncode != 0:
+        return False, combined, f"exited with status {returncode}"
     return True, combined, None
 
 
@@ -279,6 +466,15 @@ def _parse_tool_version(output: str) -> tuple[str | None, str | None]:
 
 def _ffmpeg_version_advisory(version: str | None, raw_line: str | None = None) -> str | None:
     if not version:
+        return None
+    semver_match = _SEMVER_RE.match(version)
+    if semver_match:
+        major = int(semver_match.group(1))
+        if major < FFMPEG_MIN_RECOMMENDED_MAJOR:
+            return (
+                f"FFmpeg build '{version}' is older than {FFMPEG_MIN_RECOMMENDED_MAJOR}.0; "
+                f"consider upgrading to FFmpeg {FFMPEG_MIN_RECOMMENDED_MAJOR}.0+ for current libass and filter compatibility."
+            )
         return None
     iso_match = _SNAPSHOT_ISO_DATE_RE.search(version)
     if iso_match:
@@ -295,15 +491,6 @@ def _ffmpeg_version_advisory(version: str | None, raw_line: str | None = None) -
         if year < FFMPEG_MIN_RECOMMENDED_SNAPSHOT_YEAR:
             return (
                 f"FFmpeg build '{version}' is a pre-{FFMPEG_MIN_RECOMMENDED_SNAPSHOT_YEAR} snapshot; "
-                f"consider upgrading to FFmpeg {FFMPEG_MIN_RECOMMENDED_MAJOR}.0+ for current libass and filter compatibility."
-            )
-        return None
-    semver_match = _SEMVER_RE.match(version)
-    if semver_match:
-        major = int(semver_match.group(1))
-        if major < FFMPEG_MIN_RECOMMENDED_MAJOR:
-            return (
-                f"FFmpeg build '{version}' is older than {FFMPEG_MIN_RECOMMENDED_MAJOR}.0; "
                 f"consider upgrading to FFmpeg {FFMPEG_MIN_RECOMMENDED_MAJOR}.0+ for current libass and filter compatibility."
             )
         return None
@@ -393,8 +580,8 @@ def command_doctor(args: argparse.Namespace) -> int:
     root = resolve_project_root()
     raw_dir = root / ".raw" / "sources"
     raw_sources = sorted(raw_dir.glob("*")) if raw_dir.is_dir() and not _is_symlink_or_junction(raw_dir) else []
-    ffmpeg_path = shutil.which("ffmpeg")
-    ffprobe_path = shutil.which("ffprobe")
+    ffmpeg_path = _resolve_external_binary("ffmpeg")
+    ffprobe_path = _resolve_external_binary("ffprobe")
     media_probe = _probe_ffmpeg_capabilities(ffmpeg_path, ffprobe_path)
     report = {
         "project": "Legends Captions",
@@ -431,16 +618,28 @@ def command_policy_report(_: argparse.Namespace) -> int:
     return 0
 
 
+def _split_bounded_words(text: str, *, remaining: int, loc: str = "") -> list[str]:
+    if remaining < 0:
+        raise ValueError(f"Caption input exceeds maximum of {MAX_CAPTION_TOKENS} tokens{loc}.")
+    words = text.split(None, remaining)
+    if len(words) > remaining:
+        raise ValueError(f"Caption input exceeds maximum of {MAX_CAPTION_TOKENS} tokens{loc}.")
+    return words
+
+
 def command_normalize(args: argparse.Namespace) -> int:
     if args.input and args.text:
         raise ValueError("Provide either positional text or --input <json_or_jsonl_path>, not both.")
     if args.input:
         tokens = _load_caption_input_tokens(Path(args.input), default_start=0.0)
+        if len(tokens) > MAX_CAPTION_TOKENS:
+            raise ValueError(f"Caption input exceeds maximum of {MAX_CAPTION_TOKENS} tokens.")
         result = apply_caption_policy(tokens)
         source = str(args.input)
     elif args.text:
         text = " ".join(args.text)
-        result = apply_caption_policy(text.split())
+        words = _split_bounded_words(text, remaining=MAX_CAPTION_TOKENS)
+        result = apply_caption_policy(words)
         source = "cli"
     else:
         raise ValueError("Provide either positional text or --input <json_or_jsonl_path>.")
@@ -499,11 +698,19 @@ def _parse_jsonl_records(raw: str, *, source_name: str) -> list[tuple[int, dict[
         stripped = raw_line.strip()
         if not stripped:
             continue
+        if len(records) >= MAX_CAPTION_TOKENS:
+            raise ValueError(
+                f"Caption input exceeds maximum of {MAX_CAPTION_TOKENS} tokens in {source_name} at line {line_no}."
+            )
         try:
             obj = json.loads(stripped, parse_constant=_reject_nonfinite)
         except json.JSONDecodeError as exc:
             raise ValueError(
                 f"Malformed JSONL in {source_name} at line {line_no} (column {exc.colno}): {exc.msg}"
+            ) from None
+        except RecursionError:
+            raise ValueError(
+                f"Malformed JSONL in {source_name} at line {line_no}: nesting depth exceeded."
             ) from None
         except ValueError as exc:
             raise ValueError(f"Malformed JSONL in {source_name} at line {line_no}: {exc}") from None
@@ -531,7 +738,7 @@ def _tokens_from_items(
         line_no = line_numbers[idx_item] if line_numbers is not None else None
         loc = _format_location(source_name, line_no)
         if not strict_objects and isinstance(item, str):
-            words = item.split()
+            words = _split_bounded_words(item, remaining=MAX_CAPTION_TOKENS - len(tokens), loc=loc)
             for word in words:
                 end_cur = min(MAX_TIMECODE_SECONDS, cursor + 0.35)
                 tokens.append(CaptionToken(text=word, start=cursor, end=end_cur, source_text=word))
@@ -541,19 +748,21 @@ def _tokens_from_items(
             if strict_objects:
                 raise ValueError(f"Malformed record{loc}: expected JSON object, got {type(item).__name__}.")
             continue
-        text_val = item.get("text")
-        if text_val is None:
-            text_val = item.get("word")
-        if text_val is None:
-            text_val = item.get("token")
-        if text_val is not None and not isinstance(text_val, str):
-            raise ValueError(f"Invalid token text{loc}: expected string, got {type(text_val).__name__}.")
-        raw_text = (text_val or "").strip()
+        raw_text = ""
+        for field_key in ("word", "text", "token"):
+            val = item.get(field_key)
+            if val is None:
+                continue
+            if not isinstance(val, str):
+                raise ValueError(f"Invalid token text{loc}: expected string, got {type(val).__name__}.")
+            candidate = val.strip()
+            if candidate and not raw_text:
+                raw_text = candidate
         if not raw_text:
             if strict_objects:
                 raise ValueError(f"Missing non-empty 'word', 'text', or 'token' field{loc}.")
             continue
-        words = raw_text.split()
+        words = _split_bounded_words(raw_text, remaining=MAX_CAPTION_TOKENS - len(tokens), loc=loc)
         raw_start = item["start"] if item.get("start") is not None else item.get("start_seconds")
         raw_end = item["end"] if item.get("end") is not None else item.get("end_seconds")
         try:
@@ -582,6 +791,7 @@ def _tokens_from_items(
 
 def _tokens_from_json_payload(payload: object, default_start: float = 0.0) -> list[CaptionToken]:
     if isinstance(payload, str):
+        payload = payload.removeprefix("\ufeff")
         try:
             parsed = json.loads(payload, parse_constant=_reject_nonfinite)
         except json.JSONDecodeError as exc:
@@ -595,11 +805,13 @@ def _tokens_from_json_payload(payload: object, default_start: float = 0.0) -> li
                     strict_objects=True,
                 )
             raise ValueError(f"Invalid JSON input (line {exc.lineno}, column {exc.colno}): {exc.msg}") from None
+        except RecursionError:
+            raise ValueError("Invalid JSON input: nesting depth exceeded.") from None
         if isinstance(parsed, dict) and not any(
             isinstance(parsed.get(key), list) for key in ("tokens", "words", "events", "segments")
         ) and any(parsed.get(key) is not None for key in ("word", "text", "token")):
             return _tokens_from_items([parsed], default_start, source_name="input", line_numbers=[1], strict_objects=True)
-        return _tokens_from_json_payload(parsed, default_start=default_start)
+        payload = parsed
 
     items: list[object]
     if isinstance(payload, list):
@@ -651,6 +863,8 @@ def _load_caption_input_tokens(
         raise ValueError(
             f"Invalid JSON in {label} ({path.name} line {exc.lineno}, column {exc.colno}): {exc.msg}"
         ) from None
+    except RecursionError:
+        raise ValueError(f"Invalid JSON in {label} ({path.name}): nesting depth exceeded.") from None
     return _tokens_from_json_payload(payload, default_start=default_start)
 
 
@@ -664,8 +878,10 @@ def _resolve_render_policy(args: argparse.Namespace) -> PolicyResult:
     if args.input:
         input_path = Path(args.input)
         tokens = _load_caption_input_tokens(input_path, default_start=start)
+        if len(tokens) > MAX_CAPTION_TOKENS:
+            raise ValueError(f"Caption input exceeds maximum of {MAX_CAPTION_TOKENS} tokens.")
     elif args.text:
-        words = " ".join(args.text).split()
+        words = _split_bounded_words(" ".join(args.text), remaining=MAX_CAPTION_TOKENS)
         duration = float(args.duration) if args.duration is not None else max(1.0, len(words) * 0.35)
         if start + duration > MAX_TIMECODE_SECONDS:
             raise ValueError(f"Start + duration exceeds maximum {MAX_TIMECODE_SECONDS} seconds.")
@@ -723,25 +939,19 @@ def command_render_ass(args: argparse.Namespace) -> int:
     ass_doc = build_ass_document(events, width=args.width, height=args.height, style=style)
 
     overwrite = bool(getattr(args, "overwrite", False))
-    if args.output:
-        output_path = Path(args.output)
-        if _is_symlink_or_junction(output_path):
-            raise ValueError(f"Refusing symlink or junction output path for --output: {output_path}")
-        _check_parent_symlinks(output_path)
-        if output_path.exists() and not overwrite:
-            raise FileExistsError(f"Refusing to overwrite existing --output file without --overwrite: {output_path}")
-    if args.manifest_output:
-        manifest_path = Path(args.manifest_output)
-        if _is_symlink_or_junction(manifest_path):
-            raise ValueError(f"Refusing symlink or junction output path for --manifest-output: {manifest_path}")
-        _check_parent_symlinks(manifest_path)
-        if manifest_path.exists() and not overwrite:
-            raise FileExistsError(
-                f"Refusing to overwrite existing --manifest-output file without --overwrite: {manifest_path}"
-            )
+    output_path = Path(args.output) if args.output else None
+    manifest_path = Path(args.manifest_output) if args.manifest_output else None
+    if output_path is not None and manifest_path is not None:
+        if os.path.normcase(os.path.abspath(str(output_path))) == os.path.normcase(
+            os.path.abspath(str(manifest_path))
+        ):
+            raise ValueError(f"--output and --manifest-output must not refer to the same path: {output_path}")
+    if output_path is not None:
+        _preflight_output_target(output_path, overwrite=overwrite, label="--output file")
+    if manifest_path is not None:
+        _preflight_output_target(manifest_path, overwrite=overwrite, label="--manifest-output file")
 
-    if args.manifest_output:
-        manifest_path = Path(args.manifest_output)
+    if manifest_path is not None:
         manifest = build_policy_manifest(result, source=str(args.input) if args.input else "cli")
         _write_safe_file(
             manifest_path,
@@ -750,13 +960,12 @@ def command_render_ass(args: argparse.Namespace) -> int:
             label="--manifest-output file",
         )
 
-    if args.output:
-        output_path = Path(args.output)
+    if output_path is not None:
         _write_safe_file(output_path, ass_doc, overwrite=overwrite, label="--output file")
         receipt = {
             "status": "ok",
             "ass_path": str(output_path),
-            "manifest_path": str(Path(args.manifest_output)) if args.manifest_output else None,
+            "manifest_path": str(manifest_path) if manifest_path is not None else None,
             "events": len(events),
             "decisions": len(result.decisions),
             "caption_text": result.caption_text(uppercase=args.uppercase),
@@ -828,7 +1037,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (ValueError, FileNotFoundError, FileExistsError) as exc:
+    except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

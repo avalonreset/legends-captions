@@ -14,6 +14,7 @@ from typing import Iterable, Sequence
 
 TRAILING_PUNCT = "!?;,:"
 SPOKEN_ACRONYMS = {"api", "css", "gpu", "html", "lora", "nfa", "seo", "ui", "ux", "vram"}
+MAX_ACRONYM_LEN = max(len(a) for a in SPOKEN_ACRONYMS)
 
 
 @dataclass(frozen=True)
@@ -226,37 +227,47 @@ def mark_spoken_acronyms(tokens: tuple[CaptionToken, ...]) -> tuple[tuple[Captio
     output = list(tokens)
     decisions: list[CorrectionDecision] = []
     i = 0
-    while i < len(output):
-        run: list[int] = []
+    total = len(output)
+    while i < total:
+        window: list[tuple[int, str, str]] = []
         j = i
-        while j < len(output):
+        while j < total and len(window) < MAX_ACRONYM_LEN:
             base, punct = split_trailing_punctuation(output[j].text)
             if len(base) == 1 and base.isalpha():
-                run.append(j)
+                window.append((j, base, punct))
                 j += 1
                 if punct:
                     break
                 continue
             break
-        acronym = "".join(split_trailing_punctuation(output[idx].text)[0] for idx in run).lower()
-        if len(run) >= 2 and acronym in SPOKEN_ACRONYMS:
-            original = " ".join(output[idx].text for idx in run)
-            for idx in run:
-                base, punct = split_trailing_punctuation(output[idx].text)
-                flags = tuple(dict.fromkeys((*output[idx].flags, "spoken_acronym_letter", acronym)))
+        matched_len = 0
+        matched_acronym = ""
+        for k in range(len(window), 1, -1):
+            if any(item_punct for _, _, item_punct in window[: k - 1]):
+                continue
+            candidate = "".join(item_base for _, item_base, _ in window[:k]).lower()
+            if candidate in SPOKEN_ACRONYMS:
+                matched_len = k
+                matched_acronym = candidate
+                break
+        if matched_len >= 2:
+            matched_slice = window[:matched_len]
+            original = " ".join(output[idx].text for idx, _, _ in matched_slice)
+            for idx, base, punct in matched_slice:
+                flags = tuple(dict.fromkeys((*output[idx].flags, "spoken_acronym_letter", matched_acronym)))
                 output[idx] = replace(output[idx], text=f"{base.upper()}{punct}", flags=flags)
             decisions.append(
                 CorrectionDecision(
                     category="spoken_acronym_timing",
                     original=original,
-                    replacement=" ".join(output[idx].text for idx in run),
+                    replacement=" ".join(output[idx].text for idx, _, _ in matched_slice),
                     reason="The speaker spelled the acronym, so each letter should remain independently highlightable.",
                     confidence=0.99,
-                    span_start=run[0],
-                    span_end=run[-1] + 1,
+                    span_start=matched_slice[0][0],
+                    span_end=matched_slice[-1][0] + 1,
                 )
             )
-            i = run[-1] + 1
+            i = matched_slice[-1][0] + 1
         else:
             i += 1
     return tuple(output), tuple(decisions)

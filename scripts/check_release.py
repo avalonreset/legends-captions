@@ -12,7 +12,19 @@ import sys
 from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[1]
-SKIP = {".git", ".venv", "dist", "build", "__pycache__", ".integration", ".github-audit"}
+SKIP = {
+    ".git",
+    ".venv",
+    "dist",
+    "build",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".integration",
+    ".github-audit",
+}
+SKIP_REL_DIRS = {"release/art"}
 REQUIRED = [
     "README.md",
     "LICENSE",
@@ -44,7 +56,36 @@ REQUIRED = [
     "assets/cards/r1/slot-7-message-avalon-reset.svg",
     "assets/cards/r1/slot-collection-star-shrine.svg",
 ]
-TEXT_SUFFIXES = {".md", ".py", ".json", ".toml", ".yml", ".yaml", ".in", ".txt", ".cfg", ".ini", ".cff", ".svg"}
+TEXT_SUFFIXES = {
+    ".md",
+    ".py",
+    ".json",
+    ".jsonl",
+    ".toml",
+    ".yml",
+    ".yaml",
+    ".in",
+    ".txt",
+    ".cfg",
+    ".ini",
+    ".cff",
+    ".svg",
+    ".ass",
+    ".srt",
+    ".vtt",
+    ".css",
+    ".sh",
+}
+TEXT_FILENAMES = {
+    "LICENSE",
+    "NOTICE",
+    "CODEOWNERS",
+    ".env.example",
+    ".gitignore",
+    ".gitattributes",
+    ".legends-module",
+    ".legends-router-pin",
+}
 FORBIDDEN = [
     r"(?i)[a-z]:\\{1,2}users\\{1,2}(?!\\|public\b|default\b|someone\b|you\b|<)",
     r"(?i)\.tail[a-z0-9]+\.ts\.net",
@@ -167,7 +208,13 @@ def check(root: Path = ROOT) -> list[str]:
 
     skill_files: list[str] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP and not d.endswith(".egg-info")]
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if d not in SKIP
+            and not d.endswith(".egg-info")
+            and (Path(dirpath) / d).relative_to(root).as_posix() not in SKIP_REL_DIRS
+        ]
         for filename in filenames:
             path = Path(dirpath) / filename
             rel = path.relative_to(root)
@@ -179,9 +226,18 @@ def check(root: Path = ROOT) -> list[str]:
             if path.suffix.lower() in {".png", ".webp"}:
                 errors.extend(f"{rel}: {issue}" for issue in image_metadata_issues(path))
                 continue
-            if path.suffix not in TEXT_SUFFIXES and path.name not in {"LICENSE", "NOTICE", ".legends-module", ".legends-router-pin"}:
+            if path.suffix not in TEXT_SUFFIXES and path.name not in TEXT_FILENAMES:
                 continue
-            text = path.read_text(encoding="utf-8-sig")
+            raw_bytes = path.read_bytes()
+            if b"\r" in raw_bytes:
+                errors.append(f"CRLF or raw carriage-return byte in text file: {rel}")
+            if raw_bytes.startswith(b"\xef\xbb\xbf"):
+                errors.append(f"UTF-8 BOM in text file: {rel}")
+            try:
+                text = raw_bytes.decode("utf-8", errors="strict")
+            except UnicodeDecodeError as exc:
+                errors.append(f"Invalid UTF-8 encoding in text file: {rel} ({exc})")
+                continue
             if CONTROL_CHAR_RE.search(text):
                 errors.append(f"Control character or replacement diamond in text file: {rel}")
             if path.name != "check_release.py":

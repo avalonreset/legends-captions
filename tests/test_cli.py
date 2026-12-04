@@ -1,5 +1,7 @@
 """Smoke and security regression tests proving the installed CLI entry points work end to end."""
 import contextlib
+import errno
+import importlib.util
 import io
 import json
 import os
@@ -25,11 +27,15 @@ from legends_captions.ass_builder import (
     format_ffmpeg_ass_filtergraph,
 )
 from legends_captions.cli import (
+    MAX_CAPTION_TOKENS,
+    MAX_PROBE_STREAM_BYTES,
     _ffmpeg_version_advisory,
     _is_symlink_or_junction,
     _parse_ffmpeg_filters,
     _parse_tool_version,
+    _probe_tool_command,
     _read_safe_text_file,
+    _resolve_external_binary,
     _tokens_from_json_payload,
     _write_safe_file,
     build_parser,
@@ -185,6 +191,9 @@ class CliSmokeTests(unittest.TestCase):
 
     def test_ass_builder_sanitizes_carriage_returns_styles_and_nonfinite_times(self) -> None:
         self.assertEqual(escape_ass("line1\r\nline2\r{tag}"), r"line1\Nline2\N\{tag\}")
+        self.assertEqual(escape_ass(r"50\50"), r"50\50")
+        self.assertEqual(escape_ass(r"C:\New\node\home"), "C:\\\u2060New\\\u2060node\\\u2060home")
+        self.assertEqual(escape_ass("C:\\New\nnext"), "C:\\\u2060New\\Nnext")
         with self.assertRaises(ValueError):
             AssStyle(font="Montserrat,0,0\nDialogue: 0,0:00:00.00")
         with self.assertRaises(ValueError):
@@ -717,6 +726,34 @@ class WordsJsonlIngestionTests(unittest.TestCase):
             self.assertIn("not both", err_both)
 
 
+class _FakePopen:
+    def __init__(
+        self,
+        argv,
+        *,
+        returncode: int = 0,
+        stdout: bytes = b"",
+        stderr: bytes = b"",
+        timeout_on_wait: bool = False,
+    ) -> None:
+        self.argv = argv
+        self.returncode = returncode
+        self.stdout = io.BytesIO(stdout)
+        self.stderr = io.BytesIO(stderr)
+        self._timeout_on_wait = timeout_on_wait
+        self.wait_timeouts: list[object] = []
+        self.killed = False
+
+    def wait(self, timeout=None):
+        self.wait_timeouts.append(timeout)
+        if self._timeout_on_wait and not self.killed:
+            raise subprocess.TimeoutExpired(self.argv, timeout or 10)
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
+
+
 class DoctorFfmpegProbeTests(unittest.TestCase):
     def run_main(self, argv):
         stdout = io.StringIO()
@@ -741,6 +778,10 @@ class DoctorFfmpegProbeTests(unittest.TestCase):
         self.assertIn("older than 6.0", _ffmpeg_version_advisory("n5.1.2-3-gabcdef") or "")
         self.assertIsNone(_ffmpeg_version_advisory("6.0"))
         self.assertIsNone(_ffmpeg_version_advisory("n7.1.1"))
+        # Semver must take precedence over embedded snapshot dates
+        self.assertIsNone(_ffmpeg_version_advisory("n6.1-20231115-gabcdef"))
+        self.assertIn("older than 6.0", _ffmpeg_version_advisory("4.4.5-20240801") or "")
+        self.assertIn("older than 6.0", _ffmpeg_version_advisory("7:5.1.6-0+deb12u1") or "")
         self.assertIn("pre-2024", _ffmpeg_version_advisory("N-108000-gabcdef-20230501") or "")
         self.assertIsNone(_ffmpeg_version_advisory("N-117000-gabcdef-20241101"))
         self.assertIn(
@@ -763,35 +804,37 @@ class DoctorFfmpegProbeTests(unittest.TestCase):
         self.assertEqual(filters, {"ass", "subtitles", "scale"})
 
     def test_doctor_reports_modern_ffmpeg_and_libass_filters_without_shell(self) -> None:
-        calls: list[tuple[list[str], dict]] = []
+        calls: list[tuple[list[str], dict, _FakePopen]] = []
 
-        def fake_which(name: str) -> str | None:
+        def fake_resolve(name: str) -> str | None:
             return f"/usr/bin/{name}"
 
-        def fake_run(argv, **kwargs):
-            calls.append((list(argv), dict(kwargs)))
+        def fake_popen(argv, **kwargs):
             if argv[0].endswith("ffmpeg") and "-version" in argv:
-                return subprocess.CompletedProcess(
-                    argv, 0, stdout="ffmpeg version 8.1.4 Copyright (c) 2000-2026 the FFmpeg developers\n", stderr=""
-                )
-            if argv[0].endswith("ffmpeg") and "-filters" in argv:
-                return subprocess.CompletedProcess(
+                proc = _FakePopen(
                     argv,
-                    0,
+                    stdout=b"ffmpeg version 8.1.4 Copyright (c) 2000-2026 the FFmpeg developers\n",
+                )
+            elif argv[0].endswith("ffmpeg") and "-filters" in argv:
+                proc = _FakePopen(
+                    argv,
                     stdout=(
-                        " ... ass               V->V       Render ASS subtitles onto input video using the libass library.\n"
-                        " ... subtitles         V->V       Render text subtitles onto input video using the libass library.\n"
+                        b" ... ass               V->V       Render ASS subtitles onto input video using the libass library.\n"
+                        b" ... subtitles         V->V       Render text subtitles onto input video using the libass library.\n"
                     ),
-                    stderr="",
                 )
-            if argv[0].endswith("ffprobe") and "-version" in argv:
-                return subprocess.CompletedProcess(
-                    argv, 0, stdout="ffprobe version 8.1.4 Copyright (c) 2000-2026 the FFmpeg developers\n", stderr=""
+            elif argv[0].endswith("ffprobe") and "-version" in argv:
+                proc = _FakePopen(
+                    argv,
+                    stdout=b"ffprobe version 8.1.4 Copyright (c) 2000-2026 the FFmpeg developers\n",
                 )
-            raise AssertionError(f"Unexpected probe command: {argv}")
+            else:
+                raise AssertionError(f"Unexpected probe command: {argv}")
+            calls.append((list(argv), dict(kwargs), proc))
+            return proc
 
-        with mock.patch("legends_captions.cli.shutil.which", side_effect=fake_which), mock.patch(
-            "legends_captions.cli.subprocess.run", side_effect=fake_run
+        with mock.patch("legends_captions.cli._resolve_external_binary", side_effect=fake_resolve), mock.patch(
+            "legends_captions.cli.subprocess.Popen", side_effect=fake_popen
         ):
             code, out, err = self.run_main(["doctor"])
 
@@ -806,39 +849,34 @@ class DoctorFfmpegProbeTests(unittest.TestCase):
         self.assertTrue(report["subtitles_filter_available"])
         self.assertEqual(report["advisories"], [])
         self.assertEqual(len(calls), 3)
-        for argv, kwargs in calls:
+        for argv, kwargs, proc in calls:
             self.assertIsInstance(argv, list)
             self.assertFalse(kwargs.get("shell", False))
-            self.assertGreater(kwargs.get("timeout", 0), 0)
+            self.assertEqual(kwargs.get("stdin"), subprocess.DEVNULL)
+            self.assertGreater(proc.wait_timeouts[0], 0)
 
     def test_doctor_flags_pre_2024_snapshot_and_missing_libass_as_advisories(self) -> None:
-        def fake_which(name: str) -> str | None:
+        def fake_resolve(name: str) -> str | None:
             return f"/opt/bin/{name}"
 
-        def fake_run(argv, **kwargs):
+        def fake_popen(argv, **kwargs):
             if argv[0].endswith("ffmpeg") and "-version" in argv:
-                return subprocess.CompletedProcess(
+                return _FakePopen(
                     argv,
-                    0,
-                    stdout="ffmpeg version 2022-09-26-git-dd2ea014ef-full_build-www.gyan.dev Copyright (c) 2000-2022\n",
-                    stderr="",
+                    stdout=b"ffmpeg version 2022-09-26-git-dd2ea014ef-full_build-www.gyan.dev Copyright (c) 2000-2022\n",
                 )
             if argv[0].endswith("ffmpeg") and "-filters" in argv:
-                return subprocess.CompletedProcess(
+                return _FakePopen(
                     argv,
-                    0,
-                    stdout=" T.. scale             V->V       Scale the input video size.\n",
-                    stderr="",
+                    stdout=b" T.. scale             V->V       Scale the input video size.\n",
                 )
-            return subprocess.CompletedProcess(
+            return _FakePopen(
                 argv,
-                0,
-                stdout="ffprobe version 2022-09-26-git-dd2ea014ef-full_build-www.gyan.dev Copyright (c) 2007-2022\n",
-                stderr="",
+                stdout=b"ffprobe version 2022-09-26-git-dd2ea014ef-full_build-www.gyan.dev Copyright (c) 2007-2022\n",
             )
 
-        with mock.patch("legends_captions.cli.shutil.which", side_effect=fake_which), mock.patch(
-            "legends_captions.cli.subprocess.run", side_effect=fake_run
+        with mock.patch("legends_captions.cli._resolve_external_binary", side_effect=fake_resolve), mock.patch(
+            "legends_captions.cli.subprocess.Popen", side_effect=fake_popen
         ):
             code, out, _ = self.run_main(["doctor"])
 
@@ -852,7 +890,7 @@ class DoctorFfmpegProbeTests(unittest.TestCase):
         self.assertTrue(any("libass" in note for note in report["advisories"]))
 
     def test_doctor_handles_missing_binaries_and_probe_timeout_gracefully(self) -> None:
-        with mock.patch("legends_captions.cli.shutil.which", return_value=None):
+        with mock.patch("legends_captions.cli._resolve_external_binary", return_value=None):
             code, out, _ = self.run_main(["doctor"])
         self.assertEqual(code, 0)
         report = json.loads(out)
@@ -864,11 +902,15 @@ class DoctorFfmpegProbeTests(unittest.TestCase):
         self.assertFalse(report["subtitles_filter_available"])
         self.assertGreaterEqual(len(report["advisories"]), 2)
 
-        def fake_timeout(argv, **kwargs):
-            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", 10))
+        procs: list[_FakePopen] = []
 
-        with mock.patch("legends_captions.cli.shutil.which", return_value="/usr/bin/ffmpeg"), mock.patch(
-            "legends_captions.cli.subprocess.run", side_effect=fake_timeout
+        def fake_timeout_popen(argv, **kwargs):
+            proc = _FakePopen(argv, timeout_on_wait=True)
+            procs.append(proc)
+            return proc
+
+        with mock.patch("legends_captions.cli._resolve_external_binary", return_value="/usr/bin/ffmpeg"), mock.patch(
+            "legends_captions.cli.subprocess.Popen", side_effect=fake_timeout_popen
         ):
             code_to, out_to, _ = self.run_main(["doctor"])
         self.assertEqual(code_to, 0)
@@ -876,6 +918,427 @@ class DoctorFfmpegProbeTests(unittest.TestCase):
         self.assertIsNone(report_to["ffmpeg_version"])
         self.assertFalse(report_to["ass_filter_available"])
         self.assertTrue(any("timed out" in note for note in report_to["advisories"]))
+        self.assertTrue(all(p.killed for p in procs))
+
+    def test_probe_tool_command_bounds_stdout_and_stderr_streams(self) -> None:
+        script = (
+            "import sys; "
+            "sys.stdout.buffer.write(b'A' * (1024 * 1024 + 250000)); "
+            "sys.stderr.buffer.write(b'B' * (1024 * 1024 + 250000))"
+        )
+        ok, combined, err = _probe_tool_command([sys.executable, "-c", script], timeout=15)
+        self.assertTrue(ok, msg=err)
+        self.assertIsNone(err)
+        self.assertEqual(combined.count("A"), MAX_PROBE_STREAM_BYTES)
+        self.assertEqual(combined.count("B"), MAX_PROBE_STREAM_BYTES)
+        self.assertLessEqual(len(combined), 2 * MAX_PROBE_STREAM_BYTES + 1)
+
+    def test_resolve_external_binary_ignores_cwd_shims_relative_and_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cwd_dir = tmp_dir / "untrusted_cwd"
+            shim_dir = tmp_dir / "shim_bin"
+            safe_dir = tmp_dir / "safe_bin"
+            cwd_dir.mkdir()
+            shim_dir.mkdir()
+            safe_dir.mkdir()
+
+            # Plant local CWD decoys (.cmd, .bat, .vbs, .ps1, .exe, and POSIX binary)
+            for decoy in ("ffmpeg.cmd", "ffmpeg.bat", "ffmpeg.vbs", "ffmpeg.ps1", "ffmpeg.exe", "ffmpeg"):
+                p = cwd_dir / decoy
+                p.write_text("rem decoy\n", encoding="utf-8")
+                if sys.platform != "win32":
+                    os.chmod(p, 0o755)
+
+            # Plant script shims on PATH (must NEVER be matched on Windows)
+            for shim in ("ffmpeg.cmd", "ffmpeg.bat", "ffmpeg.vbs", "ffmpeg.ps1"):
+                (shim_dir / shim).write_text("rem shim\n", encoding="utf-8")
+
+            # Plant a real-looking binary in safe_dir
+            real_name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
+            safe_bin = safe_dir / real_name
+            safe_bin.write_bytes(b"MZ" if sys.platform == "win32" else b"#!/bin/sh\n")
+            if sys.platform != "win32":
+                os.chmod(safe_bin, 0o755)
+
+            orig_cwd = os.getcwd()
+            os.chdir(cwd_dir)
+            try:
+                # 1) Empty, '.', relative path, explicit CWD, and shim-only PATH must resolve to None
+                untrusted_path = os.pathsep.join(["", ".", "relative_bin", str(cwd_dir), str(shim_dir)])
+                with mock.patch.dict(os.environ, {"PATH": untrusted_path}):
+                    if sys.platform == "win32":
+                        self.assertIsNone(_resolve_external_binary("ffmpeg"))
+                    else:
+                        # On POSIX, shim_dir has no 'ffmpeg', cwd_dir is explicit absolute dir
+                        with mock.patch.dict(os.environ, {"PATH": os.pathsep.join(["", ".", "relative_bin", str(shim_dir)])}):
+                            self.assertIsNone(_resolve_external_binary("ffmpeg"))
+
+                # 2) Valid safe_dir resolves to safe_bin and ignores earlier CWD/shim entries
+                mixed_path = os.pathsep.join(["", ".", str(cwd_dir), str(shim_dir), str(safe_dir)])
+                with mock.patch.dict(os.environ, {"PATH": mixed_path}):
+                    resolved = _resolve_external_binary("ffmpeg")
+                    if sys.platform == "win32":
+                        self.assertEqual(resolved, str(safe_bin))
+                    else:
+                        with mock.patch.dict(os.environ, {"PATH": os.pathsep.join(["", ".", str(shim_dir), str(safe_dir)])}):
+                            self.assertEqual(_resolve_external_binary("ffmpeg"), str(safe_bin))
+
+                # 3) Symlink/junction directory on PATH is skipped
+                real_is_link = _is_symlink_or_junction
+
+                def fake_dir_link(candidate: Path) -> bool:
+                    if candidate == safe_dir:
+                        return True
+                    return real_is_link(candidate)
+
+                with mock.patch.dict(os.environ, {"PATH": str(safe_dir)}), mock.patch(
+                    "legends_captions.cli._is_symlink_or_junction", side_effect=fake_dir_link
+                ):
+                    self.assertIsNone(_resolve_external_binary("ffmpeg"))
+
+                # 4) Symlink binary candidate on PATH is skipped
+                def fake_file_link(candidate: Path) -> bool:
+                    if candidate == safe_bin:
+                        return True
+                    return real_is_link(candidate)
+
+                with mock.patch.dict(os.environ, {"PATH": str(safe_dir)}), mock.patch(
+                    "legends_captions.cli._is_symlink_or_junction", side_effect=fake_file_link
+                ):
+                    self.assertIsNone(_resolve_external_binary("ffmpeg"))
+
+                # 4b) Real Windows NTFS junction directory on PATH is skipped
+                if sys.platform == "win32":
+                    import _winapi
+
+                    junc_bin = tmp_dir / "junc_bin"
+                    _winapi.CreateJunction(str(safe_dir), str(junc_bin))
+                    try:
+                        with mock.patch.dict(os.environ, {"PATH": str(junc_bin)}):
+                            self.assertIsNone(_resolve_external_binary("ffmpeg"))
+                    finally:
+                        if junc_bin.exists() or _is_symlink_or_junction(junc_bin):
+                            os.rmdir(junc_bin)
+
+                # 5) End-to-end doctor inside untrusted CWD never resolves or executes local ffmpeg.cmd/ffmpeg.exe
+                if sys.platform == "win32":
+                    with mock.patch.dict(os.environ, {"PATH": untrusted_path}), mock.patch(
+                        "legends_captions.cli.subprocess.Popen",
+                        side_effect=AssertionError("Must not execute CWD binaries"),
+                    ):
+                        code, out, err = self.run_main(["doctor"])
+                    self.assertEqual(code, 0, msg=err)
+                    report = json.loads(out)
+                    self.assertIsNone(report["ffmpeg"])
+                    self.assertIsNone(report["ffprobe"])
+            finally:
+                os.chdir(orig_cwd)
+
+
+class SecurityRemediationRegressionTests(unittest.TestCase):
+    def run_main(self, argv):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = main(argv)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_max_caption_tokens_enforced_across_cli_inputs(self) -> None:
+        self.assertEqual(MAX_CAPTION_TOKENS, 200_000)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            big_json = tmp_dir / "many.json"
+            big_json.write_text(json.dumps(["a " * 15]), encoding="utf-8")
+            big_jsonl = tmp_dir / "many.words.jsonl"
+            big_jsonl.write_text(
+                "".join(json.dumps({"word": "w", "start": i * 0.1, "end": (i + 1) * 0.1}) + "\n" for i in range(11)),
+                encoding="utf-8",
+            )
+            ok_jsonl = tmp_dir / "ok.words.jsonl"
+            ok_jsonl.write_text(
+                "".join(json.dumps({"word": "w", "start": i * 0.1, "end": (i + 1) * 0.1}) + "\n" for i in range(10)),
+                encoding="utf-8",
+            )
+
+            with mock.patch("legends_captions.cli.MAX_CAPTION_TOKENS", 10):
+                code_json, _, err_json = self.run_main(["render-ass", "--input", str(big_json)])
+                self.assertEqual(code_json, 2)
+                self.assertIn("tokens", err_json.lower())
+
+                code_jsonl, _, err_jsonl = self.run_main(["normalize", "--input", str(big_jsonl)])
+                self.assertEqual(code_jsonl, 2)
+                self.assertIn("tokens", err_jsonl.lower())
+
+                code_inline_norm, _, err_inline_norm = self.run_main(["normalize", *(["word"] * 11)])
+                self.assertEqual(code_inline_norm, 2)
+                self.assertIn("tokens", err_inline_norm.lower())
+
+                code_inline_ass, _, err_inline_ass = self.run_main(["render-ass", *(["word"] * 11)])
+                self.assertEqual(code_inline_ass, 2)
+                self.assertIn("tokens", err_inline_ass.lower())
+
+                code_ok, _, err_ok = self.run_main(["normalize", "--input", str(ok_jsonl)])
+                self.assertEqual(code_ok, 0, msg=err_ok)
+
+    def test_deeply_nested_json_and_jsonl_fail_closed_with_exit_2(self) -> None:
+        nested = "[" * 5000 + "]" * 5000
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            deep_jsonl = tmp_dir / "deep.words.jsonl"
+            deep_jsonl.write_text(
+                '{"word": "ok", "start": 0.0, "end": 0.4}\n{"word": "deep", "x": ' + nested + "}\n",
+                encoding="utf-8",
+            )
+            deep_json = tmp_dir / "deep.json"
+            deep_json.write_text(nested, encoding="utf-8")
+            deep_cfg = tmp_dir / "deep_cfg.json"
+            deep_cfg.write_text('{"x": ' + nested + "}", encoding="utf-8")
+
+            code_jsonl, _, err_jsonl = self.run_main(["render-ass", "--input", str(deep_jsonl)])
+            self.assertEqual(code_jsonl, 2)
+            self.assertIn("line 2", err_jsonl)
+            self.assertIn("nesting depth", err_jsonl.lower())
+
+            code_norm, _, err_norm = self.run_main(["normalize", "--input", str(deep_jsonl)])
+            self.assertEqual(code_norm, 2)
+            self.assertIn("line 2", err_norm)
+
+            code_json, _, err_json = self.run_main(["render-ass", "--input", str(deep_json)])
+            self.assertEqual(code_json, 2)
+            self.assertIn("nesting depth", err_json.lower())
+
+            code_cfg, _, err_cfg = self.run_main(["doctor", "--config", str(deep_cfg)])
+            self.assertEqual(code_cfg, 2)
+            self.assertIn("nesting depth", err_cfg.lower())
+
+        with self.assertRaises(ValueError):
+            _tokens_from_json_payload(nested)
+
+    def test_utf8_bom_accepted_at_start_and_rejected_mid_file(self) -> None:
+        bom = b"\xef\xbb\xbf"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+
+            # BOM-prefixed .words.jsonl
+            bom_jsonl = tmp_dir / "bom.words.jsonl"
+            bom_jsonl.write_bytes(
+                bom
+                + (
+                    json.dumps(_make_youtube_word_row("low", 0.0, 0.3, 0))
+                    + "\n"
+                    + json.dumps(_make_youtube_word_row("raw", 0.3, 0.6, 1))
+                    + "\n"
+                ).encode("utf-8")
+            )
+            code_jsonl, out_jsonl, err_jsonl = self.run_main(["normalize", "--input", str(bom_jsonl)])
+            self.assertEqual(code_jsonl, 0, msg=err_jsonl)
+            self.assertEqual(out_jsonl.strip(), "LoRA")
+
+            # BOM-prefixed .json object
+            bom_json = tmp_dir / "bom.json"
+            bom_json.write_bytes(bom + b'{"words": [{"word": "hello", "start": 0.0, "end": 0.5}]}\n')
+            code_json, out_json, err_json = self.run_main(["normalize", "--input", str(bom_json), "--uppercase"])
+            self.assertEqual(code_json, 0, msg=err_json)
+            self.assertEqual(out_json.strip(), "HELLO")
+
+            # BOM-prefixed polyglot JSONL saved as .json
+            bom_poly = tmp_dir / "bom_poly.json"
+            bom_poly.write_bytes(
+                bom
+                + b'{"word": "hello", "start": 0.0, "end": 0.4}\n{"word": "world", "start": 0.4, "end": 0.8}\n'
+            )
+            code_poly, out_poly, err_poly = self.run_main(["normalize", "--input", str(bom_poly), "--uppercase"])
+            self.assertEqual(code_poly, 0, msg=err_poly)
+            self.assertEqual(out_poly.strip(), "HELLO WORLD")
+
+            # BOM-prefixed --config
+            bom_cfg = tmp_dir / "bom_cfg.json"
+            bom_cfg.write_bytes(bom + b'{"profile": "bom_profile"}\n')
+            with mock.patch("legends_captions.cli._resolve_external_binary", return_value=None):
+                code_cfg, out_cfg, err_cfg = self.run_main(["doctor", "--config", str(bom_cfg)])
+            self.assertEqual(code_cfg, 0, msg=err_cfg)
+            self.assertEqual(json.loads(out_cfg)["config_profile"], "bom_profile")
+
+            # Mid-file BOM on line 2 must still be rejected
+            mid_bom = tmp_dir / "mid_bom.words.jsonl"
+            mid_bom.write_bytes(
+                b'{"word": "ok", "start": 0.0, "end": 0.3}\n'
+                + bom
+                + b'{"word": "bad", "start": 0.3, "end": 0.6}\n'
+            )
+            code_mid, _, err_mid = self.run_main(["normalize", "--input", str(mid_bom)])
+            self.assertEqual(code_mid, 2)
+            self.assertIn("line 2", err_mid)
+
+        # Direct string payload with leading BOM
+        tokens = _tokens_from_json_payload('\ufeff{"word": "direct", "start": 0.0, "end": 0.5}\n')
+        self.assertEqual([t.text for t in tokens], ["direct"])
+
+    def test_atomic_dual_output_preflight_collision_and_oserror_handling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            ledger = tmp_dir / "ok.words.jsonl"
+            ledger.write_text(json.dumps(_make_youtube_word_row("hello", 0.0, 0.5, 0)) + "\n", encoding="utf-8")
+            existing_dir = tmp_dir / "existing_dir"
+            existing_dir.mkdir()
+            manifest_out = tmp_dir / "should_not_exist.json"
+            ass_out = tmp_dir / "should_not_exist.ass"
+
+            # Directory --output under --overwrite must fail BEFORE creating --manifest-output
+            code_dir_out, _, err_dir_out = self.run_main(
+                [
+                    "render-ass",
+                    "--input",
+                    str(ledger),
+                    "--output",
+                    str(existing_dir),
+                    "--manifest-output",
+                    str(manifest_out),
+                    "--overwrite",
+                ]
+            )
+            self.assertEqual(code_dir_out, 2)
+            self.assertIn("non-regular", err_dir_out.lower())
+            self.assertFalse(manifest_out.exists())
+
+            # Directory --manifest-output under --overwrite must fail BEFORE creating --output
+            code_dir_man, _, err_dir_man = self.run_main(
+                [
+                    "render-ass",
+                    "--input",
+                    str(ledger),
+                    "--output",
+                    str(ass_out),
+                    "--manifest-output",
+                    str(existing_dir),
+                    "--overwrite",
+                ]
+            )
+            self.assertEqual(code_dir_man, 2)
+            self.assertIn("non-regular", err_dir_man.lower())
+            self.assertFalse(ass_out.exists())
+
+            # Colliding --output and --manifest-output must fail BEFORE writing anything
+            same_path = tmp_dir / "same.ass"
+            alt_same = tmp_dir / "SAME.ASS" if sys.platform == "win32" else tmp_dir / "." / "same.ass"
+            for extra in ([], ["--overwrite"]):
+                code_col, _, err_col = self.run_main(
+                    [
+                        "render-ass",
+                        "--input",
+                        str(ledger),
+                        "--output",
+                        str(same_path),
+                        "--manifest-output",
+                        str(alt_same),
+                        *extra,
+                    ]
+                )
+                self.assertEqual(code_col, 2)
+                self.assertIn("same path", err_col.lower())
+                self.assertFalse(same_path.exists())
+
+            # OSError subclasses (PermissionError, NotADirectoryError) fail cleanly with exit 2
+            with mock.patch(
+                "legends_captions.cli._read_safe_text_file",
+                side_effect=PermissionError("access denied"),
+            ):
+                code_perm, _, err_perm = self.run_main(["normalize", "--input", str(ledger)])
+            self.assertEqual(code_perm, 2)
+            self.assertIn("access denied", err_perm)
+
+            with mock.patch(
+                "legends_captions.cli._read_safe_text_file",
+                side_effect=NotADirectoryError("not a directory"),
+            ):
+                code_nad, _, err_nad = self.run_main(["normalize", "--input", str(ledger)])
+            self.assertEqual(code_nad, 2)
+            self.assertIn("not a directory", err_nad)
+
+            if sys.platform == "win32":
+                code_badname, _, err_badname = self.run_main(["normalize", "--input", str(tmp_dir / "bad*name?.words.jsonl")])
+                self.assertEqual(code_badname, 2)
+                self.assertIn("error:", err_badname)
+
+    def test_write_safe_file_kernel_atomic_no_overwrite_and_posix_safe_open(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            target = tmp_dir / "atomic.ass"
+            _write_safe_file(target, "line1\nline2\n", overwrite=False, label="test")
+            raw = target.read_bytes()
+            self.assertEqual(raw, b"line1\nline2\n")
+            self.assertNotIn(b"\r", raw)
+
+            # Simulate concurrent creation race after preflight: os.open with O_CREAT|O_EXCL refuses to clobber
+            raced = tmp_dir / "raced.ass"
+            raced.write_text("existing-winner\n", encoding="utf-8")
+            with mock.patch("legends_captions.cli._preflight_output_target", return_value=None):
+                with self.assertRaises(FileExistsError):
+                    _write_safe_file(raced, "clobber-attempt\n", overwrite=False, label="test")
+            self.assertEqual(raced.read_text(encoding="utf-8"), "existing-winner\n")
+
+            # Verify POSIX input open uses O_RDONLY | O_NOFOLLOW | O_NONBLOCK and converts ELOOP to ValueError
+            sample = tmp_dir / "sample.json"
+            sample.write_bytes(b'{"ok": true}\n')
+            seen_flags: list[int] = []
+            real_os_open = os.open
+
+            def fake_posix_open(path_str, flags, *args):
+                seen_flags.append(flags)
+                # Strip simulated POSIX bits before calling real Win32 os.open
+                win_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                return real_os_open(path_str, win_flags)
+
+            with mock.patch("legends_captions.cli.sys.platform", "linux"), mock.patch(
+                "legends_captions.cli.os.O_NOFOLLOW", 0x20000, create=True
+            ), mock.patch(
+                "legends_captions.cli.os.O_NONBLOCK", 0x800, create=True
+            ), mock.patch("legends_captions.cli.os.open", side_effect=fake_posix_open):
+                text = _read_safe_text_file(sample, max_bytes=1024, label="sample")
+            self.assertEqual(text, '{"ok": true}\n')
+            self.assertEqual(len(seen_flags), 1)
+            self.assertEqual(seen_flags[0] & (0x20000 | 0x800), 0x20000 | 0x800)
+
+            eloop_code = getattr(errno, "ELOOP", 40)
+            with mock.patch("legends_captions.cli.sys.platform", "linux"), mock.patch(
+                "legends_captions.cli.errno.ELOOP", eloop_code, create=True
+            ), mock.patch(
+                "legends_captions.cli.os.open",
+                side_effect=OSError(eloop_code, "Too many levels of symbolic links"),
+            ):
+                with self.assertRaises(ValueError) as ctx:
+                    _read_safe_text_file(sample, max_bytes=1024, label="sample")
+                self.assertIn("symlink", str(ctx.exception).lower())
+
+    def test_empty_text_does_not_shadow_valid_word_field(self) -> None:
+        tokens = _tokens_from_json_payload(
+            [
+                {"text": "", "word": "LoRA", "start": 0.0, "end": 0.5},
+                {"word": "   ", "text": "Seedance", "start": 0.5, "end": 1.0},
+                {"word": "", "text": "", "token": "2.0", "start": 1.0, "end": 1.5},
+            ]
+        )
+        self.assertEqual(
+            [(t.text, t.start, t.end) for t in tokens],
+            [("LoRA", 0.0, 0.5), ("Seedance", 0.5, 1.0), ("2.0", 1.0, 1.5)],
+        )
+        with self.assertRaises(ValueError):
+            _tokens_from_json_payload([{"word": "LoRA", "text": 42, "start": 0.0, "end": 0.5}])
+
+    def test_check_release_detects_raw_crlf_in_text_files(self) -> None:
+        script_path = Path(__file__).resolve().parents[1] / "scripts" / "check_release.py"
+        spec = importlib.util.spec_from_file_location("check_release_mod", script_path)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            crlf_file = tmp_dir / "sample.py"
+            crlf_file.write_bytes(b"x = 1\r\n")
+            issues = module.check(tmp_dir)
+            self.assertTrue(any("CRLF" in item and "sample.py" in item for item in issues), msg=issues)
 
 
 class RoutesCatalogContractTests(unittest.TestCase):
