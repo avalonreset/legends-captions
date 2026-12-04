@@ -10,12 +10,18 @@ import re
 
 _SAFE_STYLE_TOKEN_RE = re.compile(r"^[^\r\n,{}]{1,128}$")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _ASS_LITERAL_ESCAPE_RE = re.compile(r"\\([Nnh])")
 MAX_TIMECODE_SECONDS = 86400.0
 
 
 def validate_style_identifier(value: str, field_name: str = "style") -> str:
-    if not isinstance(value, str) or not _SAFE_STYLE_TOKEN_RE.match(value) or _CONTROL_CHAR_RE.search(value):
+    if (
+        not isinstance(value, str)
+        or not _SAFE_STYLE_TOKEN_RE.match(value)
+        or _CONTROL_CHAR_RE.search(value)
+        or _SURROGATE_RE.search(value)
+    ):
         raise ValueError(
             f"Invalid {field_name} {value!r}: must be 1..128 printable characters without commas, braces, or newlines."
         )
@@ -50,20 +56,37 @@ class AssEvent:
 
     def __post_init__(self) -> None:
         validate_style_identifier(self.style, "event.style")
-        if not (isinstance(self.start, (int, float)) and not isinstance(self.start, bool) and math.isfinite(float(self.start))):
+        if not isinstance(self.start, (int, float)) or isinstance(self.start, bool):
             raise ValueError(f"Invalid event.start {self.start!r}: must be a finite number.")
-        if not (isinstance(self.end, (int, float)) and not isinstance(self.end, bool) and math.isfinite(float(self.end))):
+        try:
+            start_f = float(self.start)
+        except (ValueError, OverflowError):
+            raise ValueError(f"Invalid event.start {self.start!r}: must be a finite number.") from None
+        if not math.isfinite(start_f):
+            raise ValueError(f"Invalid event.start {self.start!r}: must be a finite number.")
+        if not isinstance(self.end, (int, float)) or isinstance(self.end, bool):
             raise ValueError(f"Invalid event.end {self.end!r}: must be a finite number.")
-        if float(self.start) < 0.0 or float(self.end) < float(self.start) or float(self.end) > MAX_TIMECODE_SECONDS:
+        try:
+            end_f = float(self.end)
+        except (ValueError, OverflowError):
+            raise ValueError(f"Invalid event.end {self.end!r}: must be a finite number.") from None
+        if not math.isfinite(end_f):
+            raise ValueError(f"Invalid event.end {self.end!r}: must be a finite number.")
+        if start_f < 0.0 or end_f < start_f or end_f > MAX_TIMECODE_SECONDS:
             raise ValueError(
                 f"Invalid event time range ({self.start}, {self.end}): expected 0.0 <= start <= end <= {MAX_TIMECODE_SECONDS}."
             )
 
 
 def ass_time(seconds: float) -> str:
-    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(float(seconds)):
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
         raise ValueError(f"Invalid timestamp {seconds!r}: must be a finite number.")
-    clamped = float(seconds)
+    try:
+        clamped = float(seconds)
+    except (ValueError, OverflowError):
+        raise ValueError(f"Invalid timestamp {seconds!r}: must be a finite number.") from None
+    if not math.isfinite(clamped):
+        raise ValueError(f"Invalid timestamp {seconds!r}: must be a finite number.")
     if clamped < 0.0:
         clamped = 0.0
     if clamped > MAX_TIMECODE_SECONDS:

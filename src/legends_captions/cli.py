@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import errno
 from importlib import resources
+import io
 import json
 import math
 import os
@@ -55,6 +56,63 @@ _SNAPSHOT_COMPACT_DATE_RE = re.compile(r"(?:^|[-_.])(20\d{2})(0[1-9]|1[0-2])(0[1
 _SEMVER_RE = re.compile(r"^(?:n|\d+:)?(\d+)\.(\d+)(?:\.(\d+))?", re.IGNORECASE)
 _COPYRIGHT_YEAR_RE = re.compile(r"Copyright\s*\(c\)\s*\d{4}-(20\d{2})", re.IGNORECASE)
 _FFMPEG_FILTER_LINE_RE = re.compile(r"^\s*[A-Za-z.]{2,6}\s+(?P<name>[A-Za-z0-9_]+)\s+\S+->\S+")
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _contains_lone_surrogate(text: str) -> bool:
+    return bool(_SURROGATE_RE.search(text))
+
+
+def _reject_lone_surrogates(obj: object, *, context: str) -> None:
+    """Iteratively reject lone UTF-16 surrogate code points in decoded JSON structures."""
+    stack: list[object] = [obj]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            if _contains_lone_surrogate(current):
+                raise ValueError(f"Invalid lone UTF-16 surrogate in {context}.")
+        elif isinstance(current, dict):
+            for key, value in current.items():
+                if isinstance(key, str) and _contains_lone_surrogate(key):
+                    raise ValueError(f"Invalid lone UTF-16 surrogate in {context}.")
+                if isinstance(value, (str, dict, list)):
+                    stack.append(value)
+        elif isinstance(current, list):
+            for item in current:
+                if isinstance(item, (str, dict, list)):
+                    stack.append(item)
+
+
+def _configure_utf8_stdio() -> None:
+    """Reconfigure real stdio TextIOWrappers to UTF-8 without touching StringIO test doubles."""
+    stdout = sys.stdout
+    if isinstance(stdout, io.TextIOWrapper):
+        try:
+            stdout.reconfigure(encoding="utf-8")
+        except (OSError, ValueError, AttributeError):
+            pass
+    stderr = sys.stderr
+    if isinstance(stderr, io.TextIOWrapper):
+        try:
+            stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
+        except (OSError, ValueError, AttributeError):
+            pass
+
+
+def _paths_collide(path_a: Path, path_b: Path) -> bool:
+    abs_a = os.path.abspath(str(path_a))
+    abs_b = os.path.abspath(str(path_b))
+    if sys.platform in {"win32", "darwin"}:
+        if os.path.normcase(abs_a).casefold() == os.path.normcase(abs_b).casefold():
+            return True
+    elif os.path.normcase(abs_a) == os.path.normcase(abs_b):
+        return True
+    try:
+        if os.path.samefile(path_a, path_b):
+            return True
+    except OSError:
+        pass
+    return False
 
 
 def resolve_project_root() -> Path:
@@ -182,13 +240,16 @@ def _read_safe_text_file(path: Path, *, max_bytes: int, label: str) -> str:
 def _read_safe_json_file(path: Path, *, max_bytes: int, label: str) -> object:
     raw = _read_safe_text_file(path, max_bytes=max_bytes, label=label)
     try:
-        return json.loads(raw, parse_constant=_reject_nonfinite)
+        payload = json.loads(raw, parse_constant=_reject_nonfinite)
     except json.JSONDecodeError as exc:
         raise ValueError(
             f"Invalid JSON in {label} ({path.name} line {exc.lineno}, column {exc.colno}): {exc.msg}"
         ) from None
     except RecursionError:
         raise ValueError(f"Invalid JSON in {label} ({path.name}): nesting depth exceeded.") from None
+    if "\\u" in raw or _contains_lone_surrogate(raw):
+        _reject_lone_surrogates(payload, context=f"{label} ({path.name})")
+    return payload
 
 
 def _preflight_output_target(path: Path, *, overwrite: bool, label: str) -> None:
@@ -292,6 +353,9 @@ def load_config(path: Path | None = None) -> dict[str, object]:
         payload = _read_safe_json_file(Path(path), max_bytes=MAX_CONFIG_BYTES, label="config file")
         if not isinstance(payload, dict):
             raise ValueError("Config file must contain a JSON object.")
+        profile = payload.get("profile")
+        if profile is not None and not isinstance(profile, str):
+            raise ValueError("Config 'profile' must be a string or null.")
         return payload
 
     try:
@@ -313,7 +377,7 @@ def load_config(path: Path | None = None) -> dict[str, object]:
 
 def _resolve_external_binary(name: str) -> str | None:
     """Resolve an external binary from explicit absolute PATH entries without CWD or script-shim hijacking."""
-    if not name or os.sep in name or (os.altsep and os.altsep in name):
+    if not name or name in {".", ".."} or "\x00" in name or os.sep in name or (os.altsep and os.altsep in name):
         return None
     raw_path = os.environ.get("PATH", "")
     if not raw_path:
@@ -337,46 +401,55 @@ def _resolve_external_binary(name: str) -> str | None:
         dir_path = Path(entry)
         if not dir_path.is_absolute():
             continue
-        if _is_symlink_or_junction(dir_path):
+        try:
+            resolved_dir = dir_path.resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
             continue
         try:
-            _check_parent_symlinks(dir_path)
-        except ValueError:
-            continue
-        try:
-            dir_st = os.lstat(dir_path)
+            dir_st = os.stat(resolved_dir)
         except (OSError, ValueError):
             continue
-        if _stat_is_symlink_or_junction(dir_st) or not stat.S_ISDIR(dir_st.st_mode):
+        if not stat.S_ISDIR(dir_st.st_mode):
             continue
         if cwd_norm is not None:
-            try:
-                resolved_dir = os.path.normcase(os.path.abspath(str(dir_path.resolve())))
-            except (OSError, ValueError):
-                continue
-            if resolved_dir == cwd_norm:
+            if os.path.normcase(os.path.abspath(str(resolved_dir))) == cwd_norm:
                 continue
 
         candidate = dir_path / candidate_name
-        if _is_symlink_or_junction(candidate):
-            continue
         try:
-            cand_st = os.lstat(candidate)
+            os.lstat(candidate)
         except (OSError, ValueError):
             continue
-        if _stat_is_symlink_or_junction(cand_st) or not stat.S_ISREG(cand_st.st_mode):
+        try:
+            resolved_cand = candidate.resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            if _is_symlink_or_junction(candidate):
+                continue
+            resolved_cand = resolved_dir / candidate_name
+        try:
+            cand_st = os.stat(resolved_cand)
+        except (OSError, ValueError):
             continue
-        if sys.platform != "win32" and not os.access(candidate, os.X_OK):
+        if not stat.S_ISREG(cand_st.st_mode):
             continue
-        return str(candidate)
+        if sys.platform == "win32":
+            if resolved_cand.suffix.lower() != ".exe":
+                continue
+            if cwd_norm is not None and os.path.normcase(os.path.abspath(str(resolved_cand.parent))) == cwd_norm:
+                continue
+        else:
+            if not os.access(resolved_cand, os.X_OK):
+                continue
+        return str(resolved_cand)
     return None
 
 
 def _drain_stream_bounded(stream: object, max_bytes: int, sink: list[bytes]) -> None:
     remaining = max_bytes
     try:
+        read_fn = getattr(stream, "read1", stream.read)  # type: ignore[attr-defined]
         while True:
-            chunk = stream.read(65536)  # type: ignore[attr-defined]
+            chunk = read_fn(65536)
             if not chunk:
                 break
             if remaining > 0:
@@ -388,7 +461,7 @@ def _drain_stream_bounded(stream: object, max_bytes: int, sink: list[bytes]) -> 
     finally:
         try:
             stream.close()  # type: ignore[attr-defined]
-        except OSError:
+        except (OSError, ValueError):
             pass
 
 
@@ -638,6 +711,8 @@ def command_normalize(args: argparse.Namespace) -> int:
         source = str(args.input)
     elif args.text:
         text = " ".join(args.text)
+        if _contains_lone_surrogate(text):
+            raise ValueError("Invalid lone UTF-16 surrogate in input text.")
         words = _split_bounded_words(text, remaining=MAX_CAPTION_TOKENS)
         result = apply_caption_policy(words)
         source = "cli"
@@ -674,7 +749,7 @@ def _validate_timestamp(value: object, field_name: str) -> float:
         raise ValueError(f"Invalid {field_name} {value!r}: expected finite number.")
     try:
         parsed = float(value)
-    except ValueError:
+    except (ValueError, OverflowError):
         raise ValueError(f"Invalid {field_name} {value!r}: expected finite number.") from None
     if not math.isfinite(parsed) or parsed < 0.0 or parsed > MAX_TIMECODE_SECONDS:
         raise ValueError(f"Invalid {field_name} {value!r}: expected 0.0 <= {field_name} <= {MAX_TIMECODE_SECONDS}.")
@@ -718,6 +793,8 @@ def _parse_jsonl_records(raw: str, *, source_name: str) -> list[tuple[int, dict[
             raise ValueError(
                 f"Malformed JSONL in {source_name} at line {line_no}: expected JSON object, got {type(obj).__name__}."
             )
+        if "\\u" in stripped or _contains_lone_surrogate(stripped):
+            _reject_lone_surrogates(obj, context=f"{source_name} at line {line_no}")
         records.append((line_no, obj))
     if not records:
         raise ValueError(f"Input JSONL file contains no JSON objects: {source_name}")
@@ -738,6 +815,8 @@ def _tokens_from_items(
         line_no = line_numbers[idx_item] if line_numbers is not None else None
         loc = _format_location(source_name, line_no)
         if not strict_objects and isinstance(item, str):
+            if _contains_lone_surrogate(item):
+                raise ValueError(f"Invalid lone UTF-16 surrogate{loc}.")
             words = _split_bounded_words(item, remaining=MAX_CAPTION_TOKENS - len(tokens), loc=loc)
             for word in words:
                 end_cur = min(MAX_TIMECODE_SECONDS, cursor + 0.35)
@@ -755,6 +834,8 @@ def _tokens_from_items(
                 continue
             if not isinstance(val, str):
                 raise ValueError(f"Invalid token text{loc}: expected string, got {type(val).__name__}.")
+            if _contains_lone_surrogate(val):
+                raise ValueError(f"Invalid lone UTF-16 surrogate{loc}.")
             candidate = val.strip()
             if candidate and not raw_text:
                 raw_text = candidate
@@ -807,6 +888,8 @@ def _tokens_from_json_payload(payload: object, default_start: float = 0.0) -> li
             raise ValueError(f"Invalid JSON input (line {exc.lineno}, column {exc.colno}): {exc.msg}") from None
         except RecursionError:
             raise ValueError("Invalid JSON input: nesting depth exceeded.") from None
+        if "\\u" in payload or _contains_lone_surrogate(payload):
+            _reject_lone_surrogates(parsed, context="input")
         if isinstance(parsed, dict) and not any(
             isinstance(parsed.get(key), list) for key in ("tokens", "words", "events", "segments")
         ) and any(parsed.get(key) is not None for key in ("word", "text", "token")):
@@ -865,14 +948,29 @@ def _load_caption_input_tokens(
         ) from None
     except RecursionError:
         raise ValueError(f"Invalid JSON in {label} ({path.name}): nesting depth exceeded.") from None
+    if "\\u" in raw or _contains_lone_surrogate(raw):
+        _reject_lone_surrogates(payload, context=f"{label} ({path.name})")
     return _tokens_from_json_payload(payload, default_start=default_start)
 
 
 def _resolve_render_policy(args: argparse.Namespace) -> PolicyResult:
     start = _validate_timestamp(args.start, "--start")
+    duration_arg: float | None = None
     if args.duration is not None:
-        if not math.isfinite(float(args.duration)) or float(args.duration) <= 0.0 or float(args.duration) > MAX_TIMECODE_SECONDS:
-            raise ValueError(f"Invalid --duration {args.duration!r}: expected positive finite number <= {MAX_TIMECODE_SECONDS}.")
+        if isinstance(args.duration, bool) or not isinstance(args.duration, (int, float, str)):
+            raise ValueError(
+                f"Invalid --duration {args.duration!r}: expected positive finite number <= {MAX_TIMECODE_SECONDS}."
+            )
+        try:
+            duration_arg = float(args.duration)
+        except (ValueError, OverflowError):
+            raise ValueError(
+                f"Invalid --duration {args.duration!r}: expected positive finite number <= {MAX_TIMECODE_SECONDS}."
+            ) from None
+        if not math.isfinite(duration_arg) or duration_arg <= 0.0 or duration_arg > MAX_TIMECODE_SECONDS:
+            raise ValueError(
+                f"Invalid --duration {args.duration!r}: expected positive finite number <= {MAX_TIMECODE_SECONDS}."
+            )
     if args.input and args.text:
         raise ValueError("Provide either positional text or --input <json_or_jsonl_path>, not both.")
     if args.input:
@@ -881,8 +979,11 @@ def _resolve_render_policy(args: argparse.Namespace) -> PolicyResult:
         if len(tokens) > MAX_CAPTION_TOKENS:
             raise ValueError(f"Caption input exceeds maximum of {MAX_CAPTION_TOKENS} tokens.")
     elif args.text:
-        words = _split_bounded_words(" ".join(args.text), remaining=MAX_CAPTION_TOKENS)
-        duration = float(args.duration) if args.duration is not None else max(1.0, len(words) * 0.35)
+        inline_text = " ".join(args.text)
+        if _contains_lone_surrogate(inline_text):
+            raise ValueError("Invalid lone UTF-16 surrogate in input text.")
+        words = _split_bounded_words(inline_text, remaining=MAX_CAPTION_TOKENS)
+        duration = duration_arg if duration_arg is not None else max(1.0, len(words) * 0.35)
         if start + duration > MAX_TIMECODE_SECONDS:
             raise ValueError(f"Start + duration exceeds maximum {MAX_TIMECODE_SECONDS} seconds.")
         step = duration / max(1, len(words))
@@ -937,31 +1038,54 @@ def command_render_ass(args: argparse.Namespace) -> int:
 
     style = AssStyle(font=args.font, font_size=args.font_size)
     ass_doc = build_ass_document(events, width=args.width, height=args.height, style=style)
+    try:
+        ass_doc.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"Rendered ASS output is not valid UTF-8: {exc}") from None
 
     overwrite = bool(getattr(args, "overwrite", False))
     output_path = Path(args.output) if args.output else None
     manifest_path = Path(args.manifest_output) if args.manifest_output else None
+    manifest_content: str | None = None
+    if manifest_path is not None:
+        manifest = build_policy_manifest(result, source=str(args.input) if args.input else "cli")
+        manifest_content = json.dumps(manifest, indent=2) + "\n"
+        try:
+            manifest_content.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"Rendered manifest output is not valid UTF-8: {exc}") from None
+
     if output_path is not None and manifest_path is not None:
-        if os.path.normcase(os.path.abspath(str(output_path))) == os.path.normcase(
-            os.path.abspath(str(manifest_path))
-        ):
+        if _paths_collide(output_path, manifest_path):
             raise ValueError(f"--output and --manifest-output must not refer to the same path: {output_path}")
     if output_path is not None:
         _preflight_output_target(output_path, overwrite=overwrite, label="--output file")
     if manifest_path is not None:
         _preflight_output_target(manifest_path, overwrite=overwrite, label="--manifest-output file")
 
-    if manifest_path is not None:
-        manifest = build_policy_manifest(result, source=str(args.input) if args.input else "cli")
+    manifest_created = False
+    if manifest_path is not None and manifest_content is not None:
+        try:
+            manifest_path.lstat()
+            manifest_existed = True
+        except FileNotFoundError:
+            manifest_existed = False
         _write_safe_file(
             manifest_path,
-            json.dumps(manifest, indent=2) + "\n",
+            manifest_content,
             overwrite=overwrite,
             label="--manifest-output file",
         )
+        manifest_created = not manifest_existed
 
     if output_path is not None:
-        _write_safe_file(output_path, ass_doc, overwrite=overwrite, label="--output file")
+        try:
+            _write_safe_file(output_path, ass_doc, overwrite=overwrite, label="--output file")
+        except Exception:
+            if manifest_created and manifest_path is not None and not _is_symlink_or_junction(manifest_path):
+                with suppress_os_error():
+                    manifest_path.unlink(missing_ok=True)
+            raise
         receipt = {
             "status": "ok",
             "ass_path": str(output_path),
@@ -1033,11 +1157,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_utf8_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RecursionError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

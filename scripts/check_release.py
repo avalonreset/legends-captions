@@ -226,7 +226,7 @@ def check(root: Path = ROOT) -> list[str]:
             if path.suffix.lower() in {".png", ".webp"}:
                 errors.extend(f"{rel}: {issue}" for issue in image_metadata_issues(path))
                 continue
-            if path.suffix not in TEXT_SUFFIXES and path.name not in TEXT_FILENAMES:
+            if path.suffix.lower() not in TEXT_SUFFIXES and path.name not in TEXT_FILENAMES:
                 continue
             raw_bytes = path.read_bytes()
             if b"\r" in raw_bytes:
@@ -244,7 +244,7 @@ def check(root: Path = ROOT) -> list[str]:
                 for pattern in FORBIDDEN:
                     if re.search(pattern, text):
                         errors.append(f"Possible private or EDR-sensitive residue ({pattern}): {rel}")
-            if path.suffix != ".md":
+            if path.suffix.lower() != ".md":
                 continue
             if "\u2014" in text or "\u2013" in text:
                 errors.append(f"Disallowed dash in copy: {rel}")

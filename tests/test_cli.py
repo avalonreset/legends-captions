@@ -29,6 +29,8 @@ from legends_captions.ass_builder import (
 from legends_captions.cli import (
     MAX_CAPTION_TOKENS,
     MAX_PROBE_STREAM_BYTES,
+    _configure_utf8_stdio,
+    _drain_stream_bounded,
     _ffmpeg_version_advisory,
     _is_symlink_or_junction,
     _parse_ffmpeg_filters,
@@ -36,6 +38,7 @@ from legends_captions.cli import (
     _probe_tool_command,
     _read_safe_text_file,
     _resolve_external_binary,
+    _resolve_render_policy,
     _tokens_from_json_payload,
     _write_safe_file,
     build_parser,
@@ -933,15 +936,59 @@ class DoctorFfmpegProbeTests(unittest.TestCase):
         self.assertEqual(combined.count("B"), MAX_PROBE_STREAM_BYTES)
         self.assertLessEqual(len(combined), 2 * MAX_PROBE_STREAM_BYTES + 1)
 
-    def test_resolve_external_binary_ignores_cwd_shims_relative_and_symlinks(self) -> None:
+    def test_drain_stream_bounded_prefers_read1_and_ignores_close_valueerror(self) -> None:
+        class _Read1Stream:
+            def __init__(self) -> None:
+                self.chunks = [b"hello", b"world", b""]
+                self.read1_calls = 0
+                self.closed = False
+
+            def read1(self, _size: int) -> bytes:
+                self.read1_calls += 1
+                return self.chunks.pop(0)
+
+            def read(self, _size: int) -> bytes:
+                raise AssertionError("Expected read1 to be preferred over read")
+
+            def close(self) -> None:
+                self.closed = True
+                raise ValueError("already closed")
+
+        sink1: list[bytes] = []
+        stream1 = _Read1Stream()
+        _drain_stream_bounded(stream1, 7, sink1)
+        self.assertEqual(b"".join(sink1), b"hellowo")
+        self.assertGreaterEqual(stream1.read1_calls, 2)
+        self.assertTrue(stream1.closed)
+
+        class _ReadOnlyStream:
+            def __init__(self) -> None:
+                self.chunks = [b"abc", b""]
+                self.closed = False
+
+            def read(self, _size: int) -> bytes:
+                return self.chunks.pop(0)
+
+            def close(self) -> None:
+                self.closed = True
+
+        sink2: list[bytes] = []
+        stream2 = _ReadOnlyStream()
+        _drain_stream_bounded(stream2, 10, sink2)
+        self.assertEqual(b"".join(sink2), b"abc")
+        self.assertTrue(stream2.closed)
+
+    def test_resolve_external_binary_allows_package_manager_links_and_blocks_cwd_and_shims(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             cwd_dir = tmp_dir / "untrusted_cwd"
             shim_dir = tmp_dir / "shim_bin"
             safe_dir = tmp_dir / "safe_bin"
+            pkg_dir = tmp_dir / "pkg_cellar_bin"
             cwd_dir.mkdir()
             shim_dir.mkdir()
             safe_dir.mkdir()
+            pkg_dir.mkdir()
 
             # Plant local CWD decoys (.cmd, .bat, .vbs, .ps1, .exe, and POSIX binary)
             for decoy in ("ffmpeg.cmd", "ffmpeg.bat", "ffmpeg.vbs", "ffmpeg.ps1", "ffmpeg.exe", "ffmpeg"):
@@ -954,74 +1001,166 @@ class DoctorFfmpegProbeTests(unittest.TestCase):
             for shim in ("ffmpeg.cmd", "ffmpeg.bat", "ffmpeg.vbs", "ffmpeg.ps1"):
                 (shim_dir / shim).write_text("rem shim\n", encoding="utf-8")
 
-            # Plant a real-looking binary in safe_dir
+            # Plant real-looking binaries in safe_dir and pkg_dir
             real_name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
             safe_bin = safe_dir / real_name
             safe_bin.write_bytes(b"MZ" if sys.platform == "win32" else b"#!/bin/sh\n")
+            pkg_bin = pkg_dir / real_name
+            pkg_bin.write_bytes(b"MZ" if sys.platform == "win32" else b"#!/bin/sh\n")
             if sys.platform != "win32":
                 os.chmod(safe_bin, 0o755)
+                os.chmod(pkg_bin, 0o755)
+
+            expected_safe_bin = str(safe_bin.resolve())
+            expected_pkg_bin = str(pkg_bin.resolve())
 
             orig_cwd = os.getcwd()
             os.chdir(cwd_dir)
             try:
-                # 1) Empty, '.', relative path, explicit CWD, and shim-only PATH must resolve to None
-                untrusted_path = os.pathsep.join(["", ".", "relative_bin", str(cwd_dir), str(shim_dir)])
+                # 1) Empty, '.', '..', relative path, explicit CWD, and shim-only PATH resolve to None
+                untrusted_path = os.pathsep.join(["", ".", "..", "relative_bin", str(cwd_dir), str(shim_dir)])
                 with mock.patch.dict(os.environ, {"PATH": untrusted_path}):
                     if sys.platform == "win32":
                         self.assertIsNone(_resolve_external_binary("ffmpeg"))
                     else:
-                        # On POSIX, shim_dir has no 'ffmpeg', cwd_dir is explicit absolute dir
-                        with mock.patch.dict(os.environ, {"PATH": os.pathsep.join(["", ".", "relative_bin", str(shim_dir)])}):
+                        with mock.patch.dict(
+                            os.environ, {"PATH": os.pathsep.join(["", ".", "..", "relative_bin", str(shim_dir)])}
+                        ):
                             self.assertIsNone(_resolve_external_binary("ffmpeg"))
 
-                # 2) Valid safe_dir resolves to safe_bin and ignores earlier CWD/shim entries
+                # 1b) NUL bytes in PATH entry or binary name are skipped safely
+                with mock.patch("legends_captions.cli.os.environ", {"PATH": f"C:\\bad\x00dir{os.pathsep}{safe_dir}"}):
+                    self.assertEqual(_resolve_external_binary("ffmpeg"), expected_safe_bin)
+                self.assertIsNone(_resolve_external_binary("bad\x00name"))
+
+                # 2) Valid safe_dir resolves to canonical safe_bin and ignores earlier CWD/shim entries
                 mixed_path = os.pathsep.join(["", ".", str(cwd_dir), str(shim_dir), str(safe_dir)])
                 with mock.patch.dict(os.environ, {"PATH": mixed_path}):
-                    resolved = _resolve_external_binary("ffmpeg")
                     if sys.platform == "win32":
-                        self.assertEqual(resolved, str(safe_bin))
+                        self.assertEqual(_resolve_external_binary("ffmpeg"), expected_safe_bin)
                     else:
                         with mock.patch.dict(os.environ, {"PATH": os.pathsep.join(["", ".", str(shim_dir), str(safe_dir)])}):
-                            self.assertEqual(_resolve_external_binary("ffmpeg"), str(safe_bin))
+                            self.assertEqual(_resolve_external_binary("ffmpeg"), expected_safe_bin)
 
-                # 3) Symlink/junction directory on PATH is skipped
-                real_is_link = _is_symlink_or_junction
+                # 3) Package-manager symlink binary resolving to safe pkg_bin SUCCEEDS (Homebrew/WinGet/Nix)
+                real_resolve = Path.resolve
 
-                def fake_dir_link(candidate: Path) -> bool:
-                    if candidate == safe_dir:
-                        return True
-                    return real_is_link(candidate)
+                def fake_resolve_to_pkg(self_path: Path, strict: bool = False) -> Path:
+                    if self_path == safe_bin:
+                        return Path(expected_pkg_bin)
+                    return real_resolve(self_path, strict=strict)
 
-                with mock.patch.dict(os.environ, {"PATH": str(safe_dir)}), mock.patch(
-                    "legends_captions.cli._is_symlink_or_junction", side_effect=fake_dir_link
+                with mock.patch.dict(os.environ, {"PATH": str(safe_dir)}), mock.patch.object(
+                    Path, "resolve", fake_resolve_to_pkg
                 ):
+                    self.assertEqual(_resolve_external_binary("ffmpeg"), expected_pkg_bin)
+
+                # 3b) Simulated POSIX Homebrew symlink enforces os.access(..., X_OK)
+                posix_bin = safe_dir / "ffmpeg"
+                posix_bin.write_bytes(b"#!/bin/sh\n")
+                expected_posix_pkg = str((pkg_dir / "ffmpeg").resolve())
+                (pkg_dir / "ffmpeg").write_bytes(b"#!/bin/sh\n")
+
+                def fake_resolve_posix_brew(self_path: Path, strict: bool = False) -> Path:
+                    if self_path == posix_bin:
+                        return Path(expected_posix_pkg)
+                    return real_resolve(self_path, strict=strict)
+
+                with mock.patch("legends_captions.cli.sys.platform", "darwin"), mock.patch.dict(
+                    os.environ, {"PATH": str(safe_dir)}
+                ), mock.patch.object(Path, "resolve", fake_resolve_posix_brew):
+                    with mock.patch("legends_captions.cli.os.access", return_value=True):
+                        self.assertEqual(_resolve_external_binary("ffmpeg"), expected_posix_pkg)
+                    with mock.patch("legends_captions.cli.os.access", return_value=False):
+                        self.assertIsNone(_resolve_external_binary("ffmpeg"))
+
+                # 4) Symlink binary resolving into CWD or to a .cmd/.bat shim is REJECTED on Windows
+                if sys.platform == "win32":
+                    cwd_bin_resolved = (cwd_dir / "ffmpeg.exe").resolve()
+                    shim_cmd_resolved = (shim_dir / "ffmpeg.cmd").resolve()
+
+                    def fake_resolve_to_cwd(self_path: Path, strict: bool = False) -> Path:
+                        if self_path == safe_bin:
+                            return cwd_bin_resolved
+                        return real_resolve(self_path, strict=strict)
+
+                    def fake_resolve_to_shim(self_path: Path, strict: bool = False) -> Path:
+                        if self_path == safe_bin:
+                            return shim_cmd_resolved
+                        return real_resolve(self_path, strict=strict)
+
+                    with mock.patch.dict(os.environ, {"PATH": str(safe_dir)}), mock.patch.object(
+                        Path, "resolve", fake_resolve_to_cwd
+                    ):
+                        self.assertIsNone(_resolve_external_binary("ffmpeg"))
+
+                    with mock.patch.dict(os.environ, {"PATH": str(safe_dir)}), mock.patch.object(
+                        Path, "resolve", fake_resolve_to_shim
+                    ):
+                        self.assertIsNone(_resolve_external_binary("ffmpeg"))
+
+                # 5) Broken/looping symlink candidate is skipped, whereas non-symlink AppExecLink stub falls back cleanly
+                def fake_resolve_broken(self_path: Path, strict: bool = False) -> Path:
+                    if self_path == safe_bin:
+                        raise OSError(1920, "The file cannot be accessed by the system")
+                    return real_resolve(self_path, strict=strict)
+
+                with mock.patch.dict(os.environ, {"PATH": str(safe_dir)}), mock.patch.object(
+                    Path, "resolve", fake_resolve_broken
+                ), mock.patch("legends_captions.cli._is_symlink_or_junction", return_value=True):
                     self.assertIsNone(_resolve_external_binary("ffmpeg"))
 
-                # 4) Symlink binary candidate on PATH is skipped
-                def fake_file_link(candidate: Path) -> bool:
-                    if candidate == safe_bin:
-                        return True
-                    return real_is_link(candidate)
+                with mock.patch.dict(os.environ, {"PATH": str(safe_dir)}), mock.patch.object(
+                    Path, "resolve", fake_resolve_broken
+                ), mock.patch("legends_captions.cli._is_symlink_or_junction", return_value=False):
+                    self.assertEqual(_resolve_external_binary("ffmpeg"), expected_safe_bin)
 
-                with mock.patch.dict(os.environ, {"PATH": str(safe_dir)}), mock.patch(
-                    "legends_captions.cli._is_symlink_or_junction", side_effect=fake_file_link
-                ):
-                    self.assertIsNone(_resolve_external_binary("ffmpeg"))
-
-                # 4b) Real Windows NTFS junction directory on PATH is skipped
+                # 6) Real Windows NTFS junction dirs on PATH: Scoop-style junction to safe_dir SUCCEEDS,
+                #    while junction pointing to CWD is REJECTED
                 if sys.platform == "win32":
                     import _winapi
 
-                    junc_bin = tmp_dir / "junc_bin"
-                    _winapi.CreateJunction(str(safe_dir), str(junc_bin))
+                    junc_safe = tmp_dir / "scoop_current_bin"
+                    junc_cwd = tmp_dir / "junc_to_cwd"
+                    _winapi.CreateJunction(str(safe_dir), str(junc_safe))
+                    _winapi.CreateJunction(str(cwd_dir), str(junc_cwd))
                     try:
-                        with mock.patch.dict(os.environ, {"PATH": str(junc_bin)}):
+                        with mock.patch.dict(os.environ, {"PATH": str(junc_safe)}):
+                            self.assertEqual(_resolve_external_binary("ffmpeg"), expected_safe_bin)
+                        with mock.patch.dict(os.environ, {"PATH": str(junc_cwd)}):
                             self.assertIsNone(_resolve_external_binary("ffmpeg"))
                     finally:
-                        if junc_bin.exists() or _is_symlink_or_junction(junc_bin):
-                            os.rmdir(junc_bin)
+                        for junc in (junc_safe, junc_cwd):
+                            if junc.exists() or _is_symlink_or_junction(junc):
+                                os.rmdir(junc)
 
-                # 5) End-to-end doctor inside untrusted CWD never resolves or executes local ffmpeg.cmd/ffmpeg.exe
+                # 7) Real file symlinks when permitted by the OS (POSIX always; Windows with Developer Mode)
+                link_dir = tmp_dir / "real_links"
+                link_dir.mkdir()
+                safe_link = link_dir / real_name
+                try:
+                    os.symlink(pkg_bin, safe_link)
+                    can_symlink = True
+                except OSError:
+                    can_symlink = False
+                if can_symlink:
+                    with mock.patch.dict(os.environ, {"PATH": str(link_dir)}):
+                        self.assertEqual(_resolve_external_binary("ffmpeg"), expected_pkg_bin)
+
+                    if sys.platform == "win32":
+                        bad_shim_dir = tmp_dir / "bad_shim_links"
+                        bad_shim_dir.mkdir()
+                        os.symlink(shim_dir / "ffmpeg.cmd", bad_shim_dir / "ffmpeg.exe")
+                        with mock.patch.dict(os.environ, {"PATH": str(bad_shim_dir)}):
+                            self.assertIsNone(_resolve_external_binary("ffmpeg"))
+
+                        bad_cwd_dir = tmp_dir / "bad_cwd_links"
+                        bad_cwd_dir.mkdir()
+                        os.symlink(cwd_dir / "ffmpeg.exe", bad_cwd_dir / "ffmpeg.exe")
+                        with mock.patch.dict(os.environ, {"PATH": str(bad_cwd_dir)}):
+                            self.assertIsNone(_resolve_external_binary("ffmpeg"))
+
+                # 8) End-to-end doctor inside untrusted CWD never resolves or executes local ffmpeg.cmd/ffmpeg.exe
                 if sys.platform == "win32":
                     with mock.patch.dict(os.environ, {"PATH": untrusted_path}), mock.patch(
                         "legends_captions.cli.subprocess.Popen",
@@ -1326,6 +1465,313 @@ class SecurityRemediationRegressionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _tokens_from_json_payload([{"word": "LoRA", "text": 42, "start": 0.0, "end": 0.5}])
 
+    def test_large_json_int_overflow_and_borderline_config_recursion_fail_closed(self) -> None:
+        huge_int = "9" * 310
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            overflow_jsonl = tmp_dir / "overflow.words.jsonl"
+            overflow_jsonl.write_text(
+                f'{{"word": "hi", "start": {huge_int}, "end": 1.0}}\n',
+                encoding="utf-8",
+            )
+            code_ov, _, err_ov = self.run_main(["render-ass", "--input", str(overflow_jsonl)])
+            self.assertEqual(code_ov, 2)
+            self.assertIn("finite number", err_ov)
+            self.assertIn("overflow.words.jsonl at line 1", err_ov)
+
+            overflow_json = tmp_dir / "overflow.json"
+            overflow_json.write_text(
+                f'{{"words": [{{"word": "hi", "start": 0.0, "end": {huge_int}}}]}}\n',
+                encoding="utf-8",
+            )
+            code_ov_json, _, err_ov_json = self.run_main(["normalize", "--input", str(overflow_json)])
+            self.assertEqual(code_ov_json, 2)
+            self.assertIn("finite number", err_ov_json)
+
+            # Direct helper overflow guards
+            with self.assertRaises(ValueError):
+                _resolve_render_policy(
+                    SimpleNamespace(start=0.0, duration=10**400, input=None, text=["hi"])
+                )
+            with self.assertRaises(ValueError):
+                AssEvent(start=10**400, end=1.0, text="hi")
+            with self.assertRaises(ValueError):
+                ass_time(10**400)
+
+            # Borderline depth-995 --config (passes C json.loads on 3.12+ and hits depth cap on 3.11)
+            borderline_cfg = tmp_dir / "borderline_cfg.json"
+            borderline_cfg.write_text('{"profile": ' + "[" * 995 + "]" * 995 + "}", encoding="utf-8")
+            with mock.patch("legends_captions.cli._resolve_external_binary", return_value=None):
+                code_cfg, _, err_cfg = self.run_main(["doctor", "--config", str(borderline_cfg)])
+            self.assertEqual(code_cfg, 2)
+            self.assertTrue(
+                "profile" in err_cfg.lower() or "nesting depth" in err_cfg.lower(),
+                msg=err_cfg,
+            )
+
+            # Non-string profile (nested list and int) rejected; null profile accepted
+            for bad_payload in ('{"profile": [[[]]]}\n', '{"profile": 123}\n'):
+                bad_profile_cfg = tmp_dir / "bad_profile.json"
+                bad_profile_cfg.write_text(bad_payload, encoding="utf-8")
+                code_bad_prof, _, err_bad_prof = self.run_main(["doctor", "--config", str(bad_profile_cfg)])
+                self.assertEqual(code_bad_prof, 2)
+                self.assertIn("string or null", err_bad_prof.lower())
+
+            null_profile_cfg = tmp_dir / "null_profile.json"
+            null_profile_cfg.write_text('{"profile": null}\n', encoding="utf-8")
+            with mock.patch("legends_captions.cli._resolve_external_binary", return_value=None):
+                code_null_prof, out_null_prof, err_null_prof = self.run_main(
+                    ["doctor", "--config", str(null_profile_cfg)]
+                )
+            self.assertEqual(code_null_prof, 0, msg=err_null_prof)
+            self.assertIsNone(json.loads(out_null_prof)["config_profile"])
+
+        # Residual RecursionError anywhere in a command fails closed with exit 2
+        with mock.patch("legends_captions.cli.command_policy_report", side_effect=RecursionError("depth limit")):
+            code_rec, _, err_rec = self.run_main(["policy-report"])
+        self.assertEqual(code_rec, 2)
+        self.assertIn("depth limit", err_rec)
+
+    def test_cp1252_stdout_reconfigured_to_utf8_for_escape_ass_and_utf8_jsonl(self) -> None:
+        # In-memory StringIO test doubles are left untouched
+        buf_out = io.StringIO()
+        buf_err = io.StringIO()
+        with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+            _configure_utf8_stdio()
+        self.assertIsInstance(buf_out, io.StringIO)
+        self.assertIsInstance(buf_err, io.StringIO)
+
+        repo_src = str(Path(__file__).resolve().parents[1] / "src")
+        base_env = os.environ.copy()
+        base_env["PYTHONPATH"] = repo_src
+        base_env["PYTHONUTF8"] = "0"
+        base_env["PYTHONIOENCODING"] = "cp1252"
+
+        # 1) render-ass r"C:\New" emits U+2060 safely on cp1252 piped stdout
+        proc_ass = subprocess.run(
+            [sys.executable, "-m", "legends_captions.cli", "render-ass", r"C:\New"],
+            env=base_env,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(proc_ass.returncode, 0, msg=proc_ass.stderr.decode("utf-8", errors="replace"))
+        ass_stdout = proc_ass.stdout.decode("utf-8", errors="strict")
+        self.assertIn("C:\\\u2060New", ass_stdout)
+
+        # 2) On Windows, also verify default piped stdout with PYTHONUTF8 and PYTHONIOENCODING unset
+        if sys.platform == "win32":
+            native_env = os.environ.copy()
+            native_env["PYTHONPATH"] = repo_src
+            native_env.pop("PYTHONUTF8", None)
+            native_env.pop("PYTHONIOENCODING", None)
+            proc_win = subprocess.run(
+                [sys.executable, "-m", "legends_captions.cli", "render-ass", r"C:\New"],
+                env=native_env,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc_win.returncode, 0, msg=proc_win.stderr.decode("utf-8", errors="replace"))
+            self.assertIn("C:\\\u2060New", proc_win.stdout.decode("utf-8", errors="strict"))
+
+        # 3) normalize & render-ass on UTF-8 *.words.jsonl with non-cp1252 tokens succeed on cp1252 stdout
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "utf8_tokens.words.jsonl"
+            rows = [
+                _make_youtube_word_row("⚡", 0.0, 0.3, 0),
+                _make_youtube_word_row("→", 0.3, 0.6, 1),
+                _make_youtube_word_row("日本語", 0.6, 1.0, 2),
+            ]
+            ledger.write_text(
+                "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows),
+                encoding="utf-8",
+            )
+            proc_norm = subprocess.run(
+                [sys.executable, "-m", "legends_captions.cli", "normalize", "--input", str(ledger)],
+                env=base_env,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc_norm.returncode, 0, msg=proc_norm.stderr.decode("utf-8", errors="replace"))
+            self.assertEqual(proc_norm.stdout.decode("utf-8", errors="strict").strip(), "⚡ → 日本語")
+
+            proc_render = subprocess.run(
+                [sys.executable, "-m", "legends_captions.cli", "render-ass", "--input", str(ledger)],
+                env=base_env,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc_render.returncode, 0, msg=proc_render.stderr.decode("utf-8", errors="replace"))
+            render_stdout = proc_render.stdout.decode("utf-8", errors="strict")
+            self.assertIn("⚡", render_stdout)
+            self.assertIn("日本語", render_stdout)
+
+    def test_lone_utf16_surrogates_macos_casefold_samefile_and_manifest_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            ass_out = tmp_dir / "out.ass"
+            man_out = tmp_dir / "man.json"
+
+            # 1) Escaped lone UTF-16 surrogates in JSONL fail before writing either output
+            surr_jsonl = tmp_dir / "surrogate.words.jsonl"
+            surr_jsonl.write_text('{"word": "bad\\ud800word", "start": 0.0, "end": 0.5}\n', encoding="utf-8")
+            code_sj, _, err_sj = self.run_main(
+                [
+                    "render-ass",
+                    "--input",
+                    str(surr_jsonl),
+                    "--output",
+                    str(ass_out),
+                    "--manifest-output",
+                    str(man_out),
+                ]
+            )
+            self.assertEqual(code_sj, 2)
+            self.assertIn("surrogate", err_sj.lower())
+            self.assertIn("line 1", err_sj)
+            self.assertFalse(ass_out.exists())
+            self.assertFalse(man_out.exists())
+
+            # 2) Escaped lone surrogate in .json and --config rejected; valid surrogate pair emoji accepted
+            surr_json = tmp_dir / "surrogate.json"
+            surr_json.write_text('{"words": [{"word": "ok\\udfff", "start": 0.0, "end": 0.5}]}\n', encoding="utf-8")
+            code_sjson, _, err_sjson = self.run_main(["normalize", "--input", str(surr_json)])
+            self.assertEqual(code_sjson, 2)
+            self.assertIn("surrogate", err_sjson.lower())
+
+            surr_cfg = tmp_dir / "surrogate_cfg.json"
+            surr_cfg.write_text('{"profile": "bad\\ud800profile"}\n', encoding="utf-8")
+            code_scfg, _, err_scfg = self.run_main(["doctor", "--config", str(surr_cfg)])
+            self.assertEqual(code_scfg, 2)
+            self.assertIn("surrogate", err_scfg.lower())
+
+            valid_pair = tmp_dir / "emoji_pair.words.jsonl"
+            valid_pair.write_text('{"word": "\\ud83d\\ude80", "start": 0.0, "end": 0.5}\n', encoding="utf-8")
+            code_vp, out_vp, err_vp = self.run_main(["normalize", "--input", str(valid_pair)])
+            self.assertEqual(code_vp, 0, msg=err_vp)
+            self.assertEqual(out_vp.strip(), "\U0001f680")
+
+            # 3) Pre-write ass_doc UTF-8 validation prevents orphan manifest even if build_ass_document returns a surrogate
+            with mock.patch("legends_captions.cli.build_ass_document", return_value="bad\ud800ass\n"):
+                code_doc, _, err_doc = self.run_main(
+                    [
+                        "render-ass",
+                        "--output",
+                        str(ass_out),
+                        "--manifest-output",
+                        str(man_out),
+                        "hello",
+                    ]
+                )
+            self.assertEqual(code_doc, 2)
+            self.assertIn("utf-8", err_doc.lower())
+            self.assertFalse(ass_out.exists())
+            self.assertFalse(man_out.exists())
+
+            # 4) macOS (darwin) casefold collision prevents dual-output clobbering
+            lower_path = tmp_dir / "case_out.ass"
+            upper_path = tmp_dir / "CASE_OUT.ASS"
+            with mock.patch("legends_captions.cli.sys.platform", "darwin"):
+                for extra in ([], ["--overwrite"]):
+                    code_mac, _, err_mac = self.run_main(
+                        [
+                            "render-ass",
+                            "--output",
+                            str(lower_path),
+                            "--manifest-output",
+                            str(upper_path),
+                            *extra,
+                            "hello",
+                        ]
+                    )
+                    self.assertEqual(code_mac, 2)
+                    self.assertIn("same path", err_mac.lower())
+                    self.assertFalse(lower_path.exists())
+
+            # 5) os.path.samefile collision blocks hardlinked existing paths even under --overwrite
+            hl_a = tmp_dir / "hard_a.ass"
+            hl_b = tmp_dir / "hard_b.json"
+            hl_a.write_text("original-content\n", encoding="utf-8")
+            try:
+                os.link(hl_a, hl_b)
+                linked = True
+            except OSError:
+                linked = False
+            if linked:
+                code_hl, _, err_hl = self.run_main(
+                    [
+                        "render-ass",
+                        "--output",
+                        str(hl_a),
+                        "--manifest-output",
+                        str(hl_b),
+                        "--overwrite",
+                        "hello",
+                    ]
+                )
+                self.assertEqual(code_hl, 2)
+                self.assertIn("same path", err_hl.lower())
+                self.assertEqual(hl_a.read_text(encoding="utf-8"), "original-content\n")
+            else:
+                with mock.patch("legends_captions.cli.os.path.samefile", return_value=True):
+                    code_sf, _, err_sf = self.run_main(
+                        [
+                            "render-ass",
+                            "--output",
+                            str(hl_a),
+                            "--manifest-output",
+                            str(hl_b),
+                            "--overwrite",
+                            "hello",
+                        ]
+                    )
+                    self.assertEqual(code_sf, 2)
+                    self.assertIn("same path", err_sf.lower())
+
+            # 6) Rollback unlinks a newly created manifest if writing output raises,
+            #    but preserves a pre-existing manifest under --overwrite
+            real_write = _write_safe_file
+
+            def fail_on_ass_write(path: Path, content: str, *, overwrite: bool, label: str) -> None:
+                if label == "--output file":
+                    raise PermissionError("simulated output write failure")
+                real_write(path, content, overwrite=overwrite, label=label)
+
+            new_man = tmp_dir / "rollback_new.json"
+            new_ass = tmp_dir / "rollback_new.ass"
+            with mock.patch("legends_captions.cli._write_safe_file", side_effect=fail_on_ass_write):
+                code_rb, _, err_rb = self.run_main(
+                    [
+                        "render-ass",
+                        "--output",
+                        str(new_ass),
+                        "--manifest-output",
+                        str(new_man),
+                        "hello",
+                    ]
+                )
+            self.assertEqual(code_rb, 2)
+            self.assertIn("simulated output write failure", err_rb)
+            self.assertFalse(new_ass.exists())
+            self.assertFalse(new_man.exists())
+
+            existing_man = tmp_dir / "existing_man.json"
+            existing_man.write_text('{"prior": true}\n', encoding="utf-8")
+            with mock.patch("legends_captions.cli._write_safe_file", side_effect=fail_on_ass_write):
+                code_keep, _, err_keep = self.run_main(
+                    [
+                        "render-ass",
+                        "--output",
+                        str(new_ass),
+                        "--manifest-output",
+                        str(existing_man),
+                        "--overwrite",
+                        "hello",
+                    ]
+                )
+            self.assertEqual(code_keep, 2)
+            self.assertIn("simulated output write failure", err_keep)
+            self.assertTrue(existing_man.exists())
+
     def test_check_release_detects_raw_crlf_in_text_files(self) -> None:
         script_path = Path(__file__).resolve().parents[1] / "scripts" / "check_release.py"
         spec = importlib.util.spec_from_file_location("check_release_mod", script_path)
@@ -1337,8 +1783,15 @@ class SecurityRemediationRegressionTests(unittest.TestCase):
             tmp_dir = Path(tmp)
             crlf_file = tmp_dir / "sample.py"
             crlf_file.write_bytes(b"x = 1\r\n")
+            upper_json = tmp_dir / "UPPER.JSON"
+            upper_json.write_bytes(b'{"ok": true}\r\n')
+            upper_md = tmp_dir / "NOTES.MD"
+            upper_md.write_bytes(b"\xef\xbb\xbfTitle \xe2\x80\x94 copy\n")
             issues = module.check(tmp_dir)
             self.assertTrue(any("CRLF" in item and "sample.py" in item for item in issues), msg=issues)
+            self.assertTrue(any("CRLF" in item and "UPPER.JSON" in item for item in issues), msg=issues)
+            self.assertTrue(any("UTF-8 BOM" in item and "NOTES.MD" in item for item in issues), msg=issues)
+            self.assertTrue(any("Disallowed dash" in item and "NOTES.MD" in item for item in issues), msg=issues)
 
 
 class RoutesCatalogContractTests(unittest.TestCase):
