@@ -1254,6 +1254,17 @@ class SecurityRemediationRegressionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _tokens_from_json_payload(nested)
 
+        # Brackets inside string values must not count toward nesting depth.
+        string_brackets = '{"word": "' + ("[" * 200) + '", "start": 0.0, "end": 0.5}'
+        tokens = _tokens_from_json_payload(string_brackets)
+        self.assertEqual(len(tokens), 1)
+        self.assertEqual(tokens[0].text, "[" * 200)
+
+        # Unterminated large string must fail cleanly in linear time without backtracking.
+        unterminated = '{"word": "' + ("a" * 50_000)
+        with self.assertRaises(ValueError):
+            _tokens_from_json_payload(unterminated)
+
     def test_utf8_bom_accepted_at_start_and_rejected_mid_file(self) -> None:
         bom = b"\xef\xbb\xbf"
         with tempfile.TemporaryDirectory() as tmp:

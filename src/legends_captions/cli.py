@@ -40,6 +40,7 @@ _CANDIDATE_REPO_ROOT = Path(__file__).resolve().parents[2]
 MAX_CONFIG_BYTES = 1 * 1024 * 1024
 MAX_INPUT_BYTES = 25 * 1024 * 1024
 MAX_CAPTION_TOKENS = 200_000
+MAX_JSON_DEPTH = 64
 MAX_PROBE_STREAM_BYTES = 1 * 1024 * 1024
 FFMPEG_PROBE_TIMEOUT_SECONDS = 10
 FFMPEG_MIN_RECOMMENDED_MAJOR = 6
@@ -57,6 +58,21 @@ _SEMVER_RE = re.compile(r"^(?:n|\d+:)?(\d+)\.(\d+)(?:\.(\d+))?", re.IGNORECASE)
 _COPYRIGHT_YEAR_RE = re.compile(r"Copyright\s*\(c\)\s*\d{4}-(20\d{2})", re.IGNORECASE)
 _FFMPEG_FILTER_LINE_RE = re.compile(r"^\s*[A-Za-z.]{2,6}\s+(?P<name>[A-Za-z0-9_]+)\s+\S+->\S+")
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+_JSON_STRUCT_TOKEN_RE = re.compile(r'"(?:[^"\\]++|\\[\s\S])*+"|[{\[\]}]')
+
+
+def _check_json_depth(raw: str, *, max_depth: int = MAX_JSON_DEPTH) -> None:
+    """Enforce deterministic JSON container nesting depth across all Python/OS runtimes."""
+    depth = 0
+    for match in _JSON_STRUCT_TOKEN_RE.finditer(raw):
+        token = match.group(0)
+        if token in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise RecursionError(f"JSON nesting depth exceeds maximum of {max_depth}.")
+        elif token in "}]":
+            if depth > 0:
+                depth -= 1
 
 
 def _contains_lone_surrogate(text: str) -> bool:
@@ -240,6 +256,7 @@ def _read_safe_text_file(path: Path, *, max_bytes: int, label: str) -> str:
 def _read_safe_json_file(path: Path, *, max_bytes: int, label: str) -> object:
     raw = _read_safe_text_file(path, max_bytes=max_bytes, label=label)
     try:
+        _check_json_depth(raw)
         payload = json.loads(raw, parse_constant=_reject_nonfinite)
     except json.JSONDecodeError as exc:
         raise ValueError(
@@ -778,6 +795,7 @@ def _parse_jsonl_records(raw: str, *, source_name: str) -> list[tuple[int, dict[
                 f"Caption input exceeds maximum of {MAX_CAPTION_TOKENS} tokens in {source_name} at line {line_no}."
             )
         try:
+            _check_json_depth(stripped)
             obj = json.loads(stripped, parse_constant=_reject_nonfinite)
         except json.JSONDecodeError as exc:
             raise ValueError(
@@ -874,6 +892,7 @@ def _tokens_from_json_payload(payload: object, default_start: float = 0.0) -> li
     if isinstance(payload, str):
         payload = payload.removeprefix("\ufeff")
         try:
+            _check_json_depth(payload)
             parsed = json.loads(payload, parse_constant=_reject_nonfinite)
         except json.JSONDecodeError as exc:
             if exc.msg == "Extra data" and payload.lstrip().startswith("{"):
