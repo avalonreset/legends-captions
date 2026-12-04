@@ -1247,6 +1247,15 @@ class SecurityRemediationRegressionTests(unittest.TestCase):
             self.assertEqual(code_json, 2)
             self.assertIn("nesting depth", err_json.lower())
 
+            # Depth just above MAX_JSON_DEPTH must also fail closed across all JSON loaders,
+            # even on runtimes where C json.loads accepts deep nesting without RecursionError.
+            moderate_nested = "[" * 70 + "]" * 70
+            moderate_json = tmp_dir / "depth70.json"
+            moderate_json.write_text(moderate_nested, encoding="utf-8")
+            code_mod, _, err_mod = self.run_main(["render-ass", "--input", str(moderate_json)])
+            self.assertEqual(code_mod, 2)
+            self.assertIn("nesting depth", err_mod.lower())
+
             code_cfg, _, err_cfg = self.run_main(["doctor", "--config", str(deep_cfg)])
             self.assertEqual(code_cfg, 2)
             self.assertIn("nesting depth", err_cfg.lower())

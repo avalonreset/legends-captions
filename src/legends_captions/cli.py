@@ -378,6 +378,7 @@ def load_config(path: Path | None = None) -> dict[str, object]:
     try:
         resource = resources.files("legends_captions").joinpath("data", "default_vertical_4k60.json")
         raw = resource.read_text(encoding="utf-8")
+        _check_json_depth(raw)
         payload = json.loads(raw, parse_constant=_reject_nonfinite)
         if isinstance(payload, dict):
             return payload
@@ -951,6 +952,7 @@ def _load_caption_input_tokens(
             strict_objects=True,
         )
     try:
+        _check_json_depth(raw)
         payload = json.loads(raw, parse_constant=_reject_nonfinite)
     except json.JSONDecodeError as exc:
         if exc.msg == "Extra data" and raw.lstrip().startswith("{"):
