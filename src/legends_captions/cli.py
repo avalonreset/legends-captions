@@ -58,7 +58,7 @@ _SEMVER_RE = re.compile(r"^(?:n|\d+:)?(\d+)\.(\d+)(?:\.(\d+))?", re.IGNORECASE)
 _COPYRIGHT_YEAR_RE = re.compile(r"Copyright\s*\(c\)\s*\d{4}-(20\d{2})", re.IGNORECASE)
 _FFMPEG_FILTER_LINE_RE = re.compile(r"^\s*[A-Za-z.]{2,6}\s+(?P<name>[A-Za-z0-9_]+)\s+\S+->\S+")
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
-_JSON_STRUCT_TOKEN_RE = re.compile(r'"(?:[^"\\]++|\\[\s\S])*+"|[{\[\]}]')
+_JSON_STRUCT_TOKEN_RE = re.compile(r'"(?:[^"\\]++|\\[\s\S])*+"?|[{\[\]}]')
 
 
 def _check_json_depth(raw: str, *, max_depth: int = MAX_JSON_DEPTH) -> None:

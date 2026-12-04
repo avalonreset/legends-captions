@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -1269,10 +1270,17 @@ class SecurityRemediationRegressionTests(unittest.TestCase):
         self.assertEqual(len(tokens), 1)
         self.assertEqual(tokens[0].text, "[" * 200)
 
-        # Unterminated large string must fail cleanly in linear time without backtracking.
-        unterminated = '{"word": "' + ("a" * 50_000)
-        with self.assertRaises(ValueError):
-            _tokens_from_json_payload(unterminated)
+        # Unterminated large strings (including escaped quotes and trailing backslash)
+        # must fail cleanly in linear time without quadratic finditer rescanning.
+        for unterminated in (
+            '{"word": "' + ("a" * 50_000),
+            '{"word": "' + (r'\"' * 50_000),
+            '{"word": "' + (r'\"' * 50_000) + "\\",
+        ):
+            t0 = time.monotonic()
+            with self.assertRaises(ValueError):
+                _tokens_from_json_payload(unterminated)
+            self.assertLess(time.monotonic() - t0, 1.0)
 
     def test_utf8_bom_accepted_at_start_and_rejected_mid_file(self) -> None:
         bom = b"\xef\xbb\xbf"
