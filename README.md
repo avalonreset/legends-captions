@@ -7,7 +7,9 @@
 [![engine](https://img.shields.io/badge/engine-active--word%20ASS%20%2B%20FFmpeg%20filter-000000?style=flat-square&labelColor=000000&color=ff0000)](src/legends_captions/cli.py)
 [![license](https://img.shields.io/github/license/avalonreset/legends-captions?label=license&style=flat-square&labelColor=000000&color=666666)](LICENSE)
 
-**Active-word video caption, Whisper/NFA word-timestamp alignment, ASS/SRT/VTT styling, and FFmpeg burn-in CLI engine (`legends-captions`) for coding agents: repair misheard domain terms (`LoRA`, `Seedance`), preserve letter-by-letter spoken acronym timing (`L O R A`), render safe-zone 9:16 / 16:9 / 1:1 SubStation Alpha scripts with JSON audit receipts, and format CWE-88 escaped FFmpeg `libavfilter` strings.**
+**`legends-captions` is an active-word video caption engine for coding agents. It takes word-timed transcripts from faster-whisper or NVIDIA NeMo Forced Aligner (NFA), repairs them, and renders styled ASS subtitles ready for an FFmpeg burn-in.**
+
+It repairs misheard domain terms (`LoRA`, `Seedance`) from a rule catalog you can inspect, keeps letter-by-letter spoken acronyms (`L O R A`) highlighted one letter at a time, renders safe-zone 9:16, 16:9 and 1:1 SubStation Alpha scripts with a JSON audit receipt, and formats CWE-88 escaped FFmpeg `libavfilter` strings. It does not transcribe or align audio, and it does not bundle FFmpeg or model weights.
 
 ![Agent Handoff](assets/cards/r1/slot-1-agent-handoff.svg)
 
@@ -25,7 +27,7 @@ Raw speech-to-text subtitles and ad-hoc chat cleanup routinely break production 
 2. **Broken word timestamps and frozen spelled-out acronyms:** When a two-word misheard phrase is repaired into a four-word technical term, naive text replacements corrupt subtitle timecodes. Worse, generic cleanup collapses spoken letters like `L O R A` into a single token, freezing active-word highlight animations across four spoken syllables.
 3. **Unescaped FFmpeg `libavfilter` paths on Windows and macOS:** Passing a raw Windows path (`C:\work\captions.ass`) or a filename containing quotes, brackets, or semicolons into `ffmpeg -filter_complex "ass=filename=..."` fails on drive colons or opens argument-injection risks (`CWE-88`).
 
-`legends-captions` is a deterministic, zero-dependency Python CLI engine that treats contextual ASR phrase repair, proportional word-span redistribution, spoken acronym letter locking, SubStation Alpha (`.ass`) rendering, and FFmpeg `libavfilter` escaping as one auditable release pipeline.
+`legends-captions` is a deterministic, zero-dependency Python CLI that handles all three in one auditable pipeline. It repairs phrases in context, redistributes word timings in proportion when a repair changes the word count, locks spoken acronym letters, renders SubStation Alpha (`.ass`), and escapes the FFmpeg `libavfilter` string.
 
 ## Ask in plain english
 
@@ -161,9 +163,9 @@ MIT License. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOT
 
 ## Start here
 
-Paste the [agent handoff block](#top) at the top of this page into your coding agent, let it wire the `cto-legends` router skill, and speak your task in plain English.
+Paste the [agent handoff block](#top) at the top of this page into your coding agent, let it wire the `cto-legends` router skill, and hand it a word-timed transcript to caption.
 
-Running a company and not a terminal? Founders and operators who want this way of working applied directly to their own business stack have one route: message Avalon Reset at [cto-legends.com/dm](https://cto-legends.com/dm) or start with a 48-hour diagnostic at [cto-legends.com/home#home-offer](https://cto-legends.com/home#home-offer). The desk is async, so the conversation starts the moment you write and nobody forces you onto a sales call.
+Running a business and not a terminal? Message Avalon Reset at [cto-legends.com/dm](https://cto-legends.com/dm) by text or voice note. It is free, and it goes straight to his desk. If you already know you want your own stack looked at, the $1,024 business intelligence plan is a written diagnosis with the evidence behind every call, plus a 10-15 minute recorded walkthrough of what to cut, fix and automate first, within 48 hours of getting your details. It is on [cto-legends.com/home#home-offer](https://cto-legends.com/home#home-offer).
 
 <p align="center"><a href="https://cto-legends.com/dm"><img src="assets/cards/r1/slot-7-message-avalon-reset.svg" width="100%" alt="Want this way of working applied to your own stack? Message Avalon Reset at cto-legends.com/dm"></a></p>
 
