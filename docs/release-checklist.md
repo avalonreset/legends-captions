@@ -16,7 +16,7 @@
   intentionally staged as release artwork.
 - Run the correction examples from the README.
 - Verify the banner and social preview paths exist.
-- Verify Skool release post and promo copy are staged under `release/`.
+- Verify the release post and promo copy are staged under `release/`.
 
 ## Private Release Assets
 
