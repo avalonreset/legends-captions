@@ -7,6 +7,8 @@
 [![engine](https://img.shields.io/badge/engine-active--word%20ASS%20%2B%20FFmpeg%20filter-000000?style=flat-square&labelColor=000000&color=ff0000)](src/legends_captions/cli.py)
 [![license](https://img.shields.io/github/license/avalonreset/legends-captions?label=license&style=flat-square&labelColor=000000&color=666666)](LICENSE)
 
+[![CTO Legends Module](https://img.shields.io/badge/cto--legends-module%20spec%20%26%20handoff-ff0000?style=flat-square&labelColor=000000)](https://cto-legends.com/modules/legends-captions) **Live module spec & agent handoff:** [cto-legends.com/modules/legends-captions](https://cto-legends.com/modules/legends-captions) | **Free AI readiness grader:** [cto-legends.com/grade](https://cto-legends.com/grade)
+
 **`legends-captions` is an active-word video caption engine for coding agents. It takes word-timed transcripts from faster-whisper or NVIDIA NeMo Forced Aligner (NFA), repairs them, and renders styled ASS subtitles ready for an FFmpeg burn-in.**
 
 It repairs misheard domain terms (`LoRA`, `Seedance`) from a rule catalog you can inspect, keeps letter-by-letter spoken acronyms (`L O R A`) highlighted one letter at a time, renders safe-zone 9:16, 16:9 and 1:1 SubStation Alpha scripts with a JSON audit receipt, and formats CWE-88 escaped FFmpeg `libavfilter` strings. It does not transcribe or align audio, and it does not bundle FFmpeg or model weights.
