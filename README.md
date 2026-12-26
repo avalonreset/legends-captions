@@ -7,7 +7,7 @@
 [![engine](https://img.shields.io/badge/engine-active--word%20ASS%20%2B%20FFmpeg%20filter-000000?style=flat-square&labelColor=000000&color=ff0000)](src/legends_captions/cli.py)
 [![license](https://img.shields.io/github/license/avalonreset/legends-captions?label=license&style=flat-square&labelColor=000000&color=666666)](LICENSE)
 
-[![CTO Legends Module](https://img.shields.io/badge/cto--legends-module%20spec%20%26%20handoff-ff0000?style=flat-square&labelColor=000000)](https://cto-legends.com/modules/legends-captions) **Live module spec & agent handoff:** [cto-legends.com/modules/legends-captions](https://cto-legends.com/modules/legends-captions) | **Free AI readiness grader:** [cto-legends.com/grade](https://cto-legends.com/grade)
+[![cto-legends module](https://img.shields.io/badge/cto--legends-module%20spec%20%26%20handoff-ff0000?style=flat-square&labelColor=000000)](https://cto-legends.com/modules/legends-captions) **Live module spec & agent handoff:** [cto-legends.com/modules/legends-captions](https://cto-legends.com/modules/legends-captions) | **Free AI readiness grader:** [cto-legends.com/grade](https://cto-legends.com/grade)
 
 **`legends-captions` is an active-word video caption engine for coding agents. It takes word-timed transcripts from faster-whisper or NVIDIA NeMo Forced Aligner (NFA), repairs them, and renders styled ASS subtitles ready for an FFmpeg burn-in.**
 
@@ -167,7 +167,7 @@ MIT License. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOT
 
 Paste the [agent handoff block](#top) at the top of this page into your coding agent, let it wire the `cto-legends` router skill, and hand it a word-timed transcript to caption.
 
-Running a business and not a terminal? Message Avalon Reset at [cto-legends.com/dm](https://cto-legends.com/dm) by text or voice note. It is free, and it goes straight to his desk. If you already know you want your own stack looked at, the $1,024 business intelligence plan is a written diagnosis with the evidence behind every call, plus a 10-15 minute recorded walkthrough of what to cut, fix and automate first, within 48 hours of getting your details. It is on [cto-legends.com/home#home-offer](https://cto-legends.com/home#home-offer).
+Running a business and not a terminal? Message Avalon Reset at [cto-legends.com/dm](https://cto-legends.com/dm) by text or voice note. It is free, and it goes straight to his desk. The desk is async, so the conversation starts the moment you write and nobody forces you onto a sales call.
 
 <p align="center"><a href="https://cto-legends.com/dm"><img src="assets/cards/r1/slot-7-message-avalon-reset.svg" width="100%" alt="Want this way of working applied to your own stack? Message Avalon Reset at cto-legends.com/dm"></a></p>
 
@@ -175,5 +175,5 @@ Running a business and not a terminal? Message Avalon Reset at [cto-legends.com/
 
 **Specification & benchmarks on cto-legends.com:**
 - **Module specification & architecture matrix:** [cto-legends.com/modules/legends-captions](https://cto-legends.com/modules/legends-captions)
-- **Related engineering dispatches:** [How to Choose MCP vs CLI Tools Without Context Bloat](https://cto-legends.com/blog?post=mcp-vs-cli) · [The 60-Minute AI Visibility Audit and Fix Scorecard](https://cto-legends.com/blog?post=ai-visibility-audit)
-- **Ecosystem hub:** [cto-legends.com/home](https://cto-legends.com/home)
+- **Related engineering dispatches:** [How to Choose MCP vs CLI Tools Without Context Bloat](https://cto-legends.com/blog/mcp-vs-cli) · [The 60-Minute AI Visibility Audit and Fix Scorecard](https://cto-legends.com/blog/ai-visibility-audit)
+- **Ecosystem hub:** [cto-legends.com](https://cto-legends.com/)
