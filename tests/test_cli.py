@@ -318,8 +318,10 @@ class WordsJsonlIngestionTests(unittest.TestCase):
             ass_text = ass_path.read_text(encoding="utf-8")
             self.assertIn("Dialogue: 0,0:00:00.12,0:00:00.72,LegendsActive,,0,0,0,,LORA", ass_text)
             self.assertIn("Dialogue: 0,0:00:00.72,0:00:01.15,LegendsActive,,0,0,0,,TEACHES", ass_text)
-            self.assertIn("Dialogue: 0,0:00:01.20,0:00:01.40,LegendsActive,,0,0,0,,EXCITING", ass_text)
-            self.assertIn("Dialogue: 0,0:00:01.80,0:00:02.00,LegendsActive,,0,0,0,,2.0.", ass_text)
+            self.assertIn("Dialogue: 0,0:00:01.20,0:00:01.33,LegendsActive,,0,0,0,,EXCITING", ass_text)
+            self.assertIn("Dialogue: 0,0:00:01.33,0:00:01.47,LegendsActive,,0,0,0,,AS", ass_text)
+            self.assertIn("Dialogue: 0,0:00:01.47,0:00:01.60,LegendsActive,,0,0,0,,SEEDANCE", ass_text)
+            self.assertIn("Dialogue: 0,0:00:01.60,0:00:02.00,LegendsActive,,0,0,0,,2.0.", ass_text)
 
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             self.assertEqual(manifest["normalized_text"], "LoRA teaches exciting as Seedance 2.0.")

@@ -1052,10 +1052,41 @@ def command_render_ass(args: argparse.Namespace) -> int:
     else:
         for token in result.tokens:
             t_start = token.start if token.start is not None else cursor
-            t_end = token.end if token.end is not None and token.end > t_start else t_start + 0.35
+            if token.end is not None and round(token.end * 100) > round(t_start * 100):
+                t_end = token.end
+            else:
+                t_end = min(MAX_TIMECODE_SECONDS, t_start + 0.35)
             display = token.text.upper() if args.uppercase else token.text
             events.append(AssEvent(start=t_start, end=t_end, text=display))
             cursor = t_end
+
+        orig_starts = [ev.start for ev in events]
+        for i in range(len(events) - 1):
+            if orig_starts[i] > orig_starts[i + 1]:
+                continue
+            cur = events[i]
+            nxt = events[i + 1]
+            cur_s_cs = round(cur.start * 100)
+            cur_e_cs = round(cur.end * 100)
+            nxt_s_cs = round(nxt.start * 100)
+            if cur.end <= nxt.start and cur_e_cs <= nxt_s_cs:
+                continue
+            if nxt_s_cs > cur_s_cs:
+                events[i] = AssEvent(start=cur.start, end=nxt.start, text=cur.text, style=cur.style)
+            else:
+                min_end = min(MAX_TIMECODE_SECONDS, (cur_s_cs + 1) / 100.0)
+                clamped_end = max(cur.start, min_end)
+                events[i] = AssEvent(start=cur.start, end=clamped_end, text=cur.text, style=cur.style)
+                new_nxt_start = max(nxt.start, clamped_end)
+                new_nxt_end = nxt.end
+                if round(new_nxt_end * 100) <= round(new_nxt_start * 100):
+                    new_nxt_end = min(MAX_TIMECODE_SECONDS, new_nxt_start + 0.35)
+                events[i + 1] = AssEvent(
+                    start=new_nxt_start,
+                    end=max(new_nxt_start, new_nxt_end),
+                    text=nxt.text,
+                    style=nxt.style,
+                )
 
     style = AssStyle(font=args.font, font_size=args.font_size)
     ass_doc = build_ass_document(events, width=args.width, height=args.height, style=style)

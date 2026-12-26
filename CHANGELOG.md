@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.1 - 2026-12-26
+
+- Fix 1:1 phrase-correction timing preservation in `distribute_timing` so same-length policy repairs keep original per-word forced-alignment timestamps instead of re-spreading evenly.
+- Fix N-to-M phrase-correction timing alignment in `apply_phrase_rules` so unchanged prefix and suffix words retain their original timestamps and are never pulled across silence gaps.
+- Fix overlapping active-word ASS events in `render-ass` word mode by clamping overlapping input ranges and zero-length extensions to the next word's start while preserving out-of-order input order.
+- Fix sub-centisecond (`< 10 ms`) words vanishing after ASS centisecond rounding by enforcing minimum 1-centisecond visibility and resolving same-centisecond adjacent starts without overlap.
+- Fix ellipsis (`...`, `…`) and wrapping quotes/brackets (`"`, `'`, `()`, `[]`, curly quotes) blocking phrase rules while reattaching stripped leading and trailing punctuation onto replacement words.
+- Add 40 hermetic active-word timing edge-case tests in `tests/test_timing_edges.py`.
+
 ## 0.2.0 - 2026-12-03
 
 - Add native line-delimited `*.words.jsonl` ledger ingestion (`render-ass --input` and `normalize --input`) for zero-friction handoffs from `legends-youtube` (`legends-yt-dlp` CrispASR Parakeet and NeMo Forced Aligner word ledgers), preserving bounded size limits, symlink and Windows NTFS junction refusal, strict UTF-8 validation, line-numbered error diagnostics, and deterministic word timing extraction.

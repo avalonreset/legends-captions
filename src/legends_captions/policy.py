@@ -13,6 +13,12 @@ from typing import Iterable, Sequence
 
 
 TRAILING_PUNCT = "!?;,:"
+LEADING_WRAP_PUNCT = "\"'([\u201c\u2018"
+TRAILING_WRAP_PUNCT = "\"')]\u201d\u2019\u2026"
+ALL_TRAILING_PUNCT = TRAILING_PUNCT + TRAILING_WRAP_PUNCT
+_LEADING_WRAP_PUNCT_SET = frozenset(LEADING_WRAP_PUNCT)
+_ALL_TRAILING_PUNCT_SET = frozenset(ALL_TRAILING_PUNCT)
+_TRAILING_END_TUPLE = tuple(ALL_TRAILING_PUNCT + ".")
 SPOKEN_ACRONYMS = {"api", "css", "gpu", "html", "lora", "nfa", "seo", "ui", "ux", "vram"}
 MAX_ACRONYM_LEN = max(len(a) for a in SPOKEN_ACRONYMS)
 
@@ -139,38 +145,122 @@ def as_tokens(words: Sequence[str | CaptionToken]) -> tuple[CaptionToken, ...]:
 def split_trailing_punctuation(text: str) -> tuple[str, str]:
     base = text
     punct = ""
-    while base and base[-1] in TRAILING_PUNCT:
-        punct = base[-1] + punct
-        base = base[:-1]
-    if base.endswith(".") and not re.search(r"\d\.\d$", base):
-        punct = "." + punct
-        base = base[:-1]
+    while base:
+        if base[-1] in _ALL_TRAILING_PUNCT_SET:
+            punct = base[-1] + punct
+            base = base[:-1]
+        elif base.endswith(".") and not re.search(r"\d\.\d$", base):
+            punct = "." + punct
+            base = base[:-1]
+        else:
+            break
     return base, punct
 
 
+def split_wrapping_punctuation(text: str) -> tuple[str, str, str]:
+    stripped = text.strip()
+    prefix = ""
+    while stripped and stripped[0] in _LEADING_WRAP_PUNCT_SET:
+        prefix += stripped[0]
+        stripped = stripped[1:]
+    base, suffix = split_trailing_punctuation(stripped)
+    return prefix, base, suffix
+
+
 def normalized_base(text: str) -> str:
-    base, _ = split_trailing_punctuation(text.strip())
+    _, base, _ = split_wrapping_punctuation(text)
     return base.lower()
 
 
 def append_final_punctuation(words: list[str], source_tokens: Sequence[CaptionToken]) -> list[str]:
-    if not words:
+    if not words or not source_tokens:
         return words
-    _, punct = split_trailing_punctuation(source_tokens[-1].text)
-    if punct and not words[-1].endswith(tuple(TRAILING_PUNCT + ".")):
+    leading, _, _ = split_wrapping_punctuation(source_tokens[0].text)
+    if leading and not words[0].startswith(leading):
+        words[0] = f"{leading}{words[0]}"
+    _, _, punct = split_wrapping_punctuation(source_tokens[-1].text)
+    if punct and not words[-1].endswith(_TRAILING_END_TUPLE):
         words[-1] = f"{words[-1]}{punct}"
     return words
+
+
+def _has_valid_timing(token: CaptionToken) -> bool:
+    return token.start is not None and token.end is not None and token.end > token.start
 
 
 def distribute_timing(source_tokens: Sequence[CaptionToken], count: int) -> list[tuple[float | None, float | None]]:
     if count <= 0:
         return []
+    if not source_tokens:
+        return [(None, None) for _ in range(count)]
+    if count == len(source_tokens) and all(_has_valid_timing(tok) for tok in source_tokens):
+        return [(tok.start, tok.end) for tok in source_tokens]
     first = source_tokens[0]
     last = source_tokens[-1]
     if first.start is None or last.end is None or last.end <= first.start:
         return [(None, None) for _ in range(count)]
     duration = (last.end - first.start) / count
-    return [(first.start + duration * i, first.start + duration * (i + 1)) for i in range(count)]
+    return [
+        (first.start + duration * i, last.end if i == count - 1 else first.start + duration * (i + 1))
+        for i in range(count)
+    ]
+
+
+def _align_replacement_timings(
+    source_tokens: Sequence[CaptionToken],
+    replacement_words: Sequence[str],
+) -> list[tuple[float | None, float | None]]:
+    count = len(replacement_words)
+    if count <= 0:
+        return []
+    if count == len(source_tokens):
+        return distribute_timing(source_tokens, count)
+
+    src_keys = [normalized_base(token.text) for token in source_tokens]
+    rep_keys = [normalized_base(word) for word in replacement_words]
+    max_common = min(len(src_keys), len(rep_keys))
+
+    prefix_len = 0
+    while prefix_len < max_common and src_keys[prefix_len] == rep_keys[prefix_len]:
+        prefix_len += 1
+
+    suffix_len = 0
+    remaining = max_common - prefix_len
+    while suffix_len < remaining and src_keys[-1 - suffix_len] == rep_keys[-1 - suffix_len]:
+        suffix_len += 1
+
+    if prefix_len == 0 and suffix_len == 0:
+        return distribute_timing(source_tokens, count)
+
+    prefix_src = source_tokens[:prefix_len]
+    suffix_src = source_tokens[len(source_tokens) - suffix_len :] if suffix_len else ()
+    mid_src = source_tokens[prefix_len : len(source_tokens) - suffix_len]
+    mid_count = count - prefix_len - suffix_len
+
+    if not all(_has_valid_timing(tok) for tok in (*prefix_src, *suffix_src)):
+        return distribute_timing(source_tokens, count)
+
+    prefix_timings: list[tuple[float | None, float | None]] = [(tok.start, tok.end) for tok in prefix_src]
+    suffix_timings: list[tuple[float | None, float | None]] = [(tok.start, tok.end) for tok in suffix_src]
+
+    if mid_count == 0:
+        mid_timings: list[tuple[float | None, float | None]] = []
+    elif mid_src:
+        mid_timings = distribute_timing(mid_src, mid_count)
+    elif (
+        prefix_src
+        and suffix_src
+        and prefix_src[-1].end is not None
+        and suffix_src[0].start is not None
+        and suffix_src[0].start > prefix_src[-1].end
+    ):
+        gap_start = prefix_src[-1].end
+        gap_dur = (suffix_src[0].start - gap_start) / mid_count
+        mid_timings = [(gap_start + gap_dur * idx, gap_start + gap_dur * (idx + 1)) for idx in range(mid_count)]
+    else:
+        return distribute_timing(source_tokens, count)
+
+    return [*prefix_timings, *mid_timings, *suffix_timings]
 
 
 def apply_phrase_rules(tokens: tuple[CaptionToken, ...]) -> tuple[tuple[CaptionToken, ...], tuple[CorrectionDecision, ...]]:
@@ -195,7 +285,7 @@ def apply_phrase_rules(tokens: tuple[CaptionToken, ...]) -> tuple[tuple[CaptionT
             continue
 
         replacement_words = append_final_punctuation(list(matched.replacement), matched_source)
-        timings = distribute_timing(matched_source, len(replacement_words))
+        timings = _align_replacement_timings(matched_source, replacement_words)
         original = " ".join(token.text for token in matched_source)
         replacement = " ".join(replacement_words)
         for word, timing in zip(replacement_words, timings):
